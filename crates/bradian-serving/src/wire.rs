@@ -480,7 +480,7 @@ impl WireServer {
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
         self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None);
+            None, None, None);
 
         // ADR 0346 — register this session's cancellation
         // flag. `CancelGuard` removes the entry on drop
@@ -510,29 +510,37 @@ impl WireServer {
                 }).await;
                 let _ = write_frame(&mut stream, &WireMessage::Bye).await;
                 self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None);
+                    &format!("session={session}"), None, None, None);
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None);
+                        &format!("session={session}"), Some("eof".into()), None, None);
                     return Ok(());
                 }
                 Err(e) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None);
+                        &format!("session={session}"), Some(format!("{e}")), None, None);
                     return Err(e);
                 }
             };
             match req {
                 WireMessage::Execute { sql } => {
                     let fp = Some(sql_fingerprint(&sql));
+                    // ADR 0354 — stamp the start of Execute
+                    // processing so each Execute-path audit
+                    // entry can report its wall-clock
+                    // duration in ms.
+                    let start = std::time::Instant::now();
+                    let elapsed_ms = || -> Option<u64> {
+                        Some(start.elapsed().as_millis() as u64)
+                    };
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone());
+                            fp.clone(), elapsed_ms());
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -570,7 +578,7 @@ impl WireServer {
                                         let msg = format!("{e}");
                                         self.audit_record(&who, "pressure_deny",
                                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                                            fp.clone());
+                                            fp.clone(), elapsed_ms());
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         continue;
@@ -600,7 +608,7 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("rows={rows_returned}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone());
+                                fp.clone(), elapsed_ms());
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
@@ -608,14 +616,14 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone());
+                                fp.clone(), elapsed_ms());
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
                             self.audit_record(&who, "execute_error",
                                 &audit_target_of(&sql),
                                 Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone());
+                                fp.clone(), elapsed_ms());
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -624,7 +632,7 @@ impl WireServer {
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None);
+                        &format!("session={session}"), Some("bye".into()), None, None);
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
@@ -651,6 +659,7 @@ impl WireServer {
     fn audit_record(
         &self, principal_id: &str, action: &str, target: &str,
         detail: Option<String>, plan_fingerprint: Option<String>,
+        duration_ms: Option<u64>,
     ) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
@@ -663,6 +672,7 @@ impl WireServer {
                 target: target.to_string(),
                 plan_fingerprint,
                 detail,
+                duration_ms,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the
@@ -2239,6 +2249,53 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0354: audit duration_ms ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_execute_rows_entry_carries_duration_ms_and_session_bounds_omit_it() {
+        // ADR 0354 — execute_rows audit entry reports
+        // the handler's wall-clock duration for the
+        // statement; session_open / session_close do
+        // not carry duration (not applicable).
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+        let duration = exec["duration_ms"].as_u64()
+            .expect("duration_ms must be an integer on execute_rows");
+        // Sanity: a trivial SELECT must complete under 5s.
+        // Primary assertion is that the field is present
+        // and typed; the bound catches a stuck handler.
+        assert!(duration < 5_000, "duration too high: {duration}");
+
+        let open = entries.iter()
+            .find(|e| e["action"] == "session_open")
+            .expect("session_open entry present");
+        assert!(open.get("duration_ms").is_none(),
+            "session_open must not carry duration_ms; got {open:?}");
+        let close = entries.iter()
+            .find(|e| e["action"] == "session_close")
+            .expect("session_close entry present");
+        assert!(close.get("duration_ms").is_none(),
+            "session_close must not carry duration_ms; got {close:?}");
     }
 
     // ---------- ADR 0353: qualified alias.col in grouped join ----------

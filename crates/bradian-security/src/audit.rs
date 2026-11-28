@@ -18,6 +18,15 @@ pub struct AuditEntry {
     pub plan_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// ADR 0354 — wall-clock milliseconds the wire
+    /// handler spent processing this action. Present on
+    /// Execute-path actions (`execute_rows`,
+    /// `execute_command`, `execute_error`,
+    /// `pressure_deny`, `authz_deny`); absent on
+    /// `session_open` / `session_close` / `session_cancel`
+    /// where the measurement doesn't apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -68,10 +77,50 @@ mod tests {
             target: "ds/p".into(),
             plan_fingerprint: Some("abc".into()),
             detail: None,
+            duration_ms: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.ends_with(b"\n"));
         assert!(std::str::from_utf8(&bytes).unwrap().contains("alice"));
+    }
+
+    #[test]
+    fn duration_ms_round_trips_present_and_absent() {
+        // ADR 0354 — the new duration_ms field is
+        // present when the handler measured it, absent
+        // (and omitted from JSON) when it didn't apply.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let log = AuditLog::open(path.clone()).unwrap();
+        log.record(&AuditEntry {
+            timestamp_ms: 1,
+            principal_id: "alice".into(),
+            action: "execute_rows".into(),
+            target: "t.public.items".into(),
+            plan_fingerprint: Some("fp".into()),
+            detail: None,
+            duration_ms: Some(42),
+        }).unwrap();
+        log.record(&AuditEntry {
+            timestamp_ms: 2,
+            principal_id: "alice".into(),
+            action: "session_open".into(),
+            target: "session=1".into(),
+            plan_fingerprint: None,
+            detail: None,
+            duration_ms: None,
+        }).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"duration_ms\":42"), "line 0: {}", lines[0]);
+        assert!(!lines[1].contains("duration_ms"), "line 1 should omit: {}", lines[1]);
+        // Round-trip parse — serde_json tolerates both shapes.
+        let a: AuditEntry = serde_json::from_str(lines[0]).unwrap();
+        let b: AuditEntry = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(a.duration_ms, Some(42));
+        assert_eq!(b.duration_ms, None);
     }
 }
