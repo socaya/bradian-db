@@ -933,6 +933,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WireClientT<S> {
             Err(e)                => Err(e),
         }
     }
+
+    /// ADR 0360 — send a Cancel frame targeting an
+    /// arbitrary session id (including this client's
+    /// own, in which case the session ends with
+    /// `ErrorMsg(5)` + `Bye`). Returns the server's
+    /// immediate ack; callers targeting their own
+    /// session should then call `drain_after_cancel`
+    /// or `cancel_self` for the full shutdown.
+    pub async fn cancel(&mut self, session: u64) -> WireResult<WireMessage> {
+        write_frame(&mut self.stream,
+            &WireMessage::Cancel { session }).await?;
+        read_frame(&mut self.stream).await
+    }
+
+    /// ADR 0360 — cancel this client's own session and
+    /// drain the full shutdown handshake. Returns
+    /// `Ok(())` when the server has sent the ack, the
+    /// `ErrorMsg(code=5)` cancel notification, and the
+    /// closing `Bye`. The client is consumed because
+    /// no further statements are possible after this
+    /// call.
+    pub async fn cancel_self(mut self) -> WireResult<()> {
+        let session = self.session;
+        write_frame(&mut self.stream,
+            &WireMessage::Cancel { session }).await?;
+        // 1 — the ack: `Command { affected: 0 }`.
+        match read_frame(&mut self.stream).await? {
+            WireMessage::Command { affected: 0 } => {}
+            other => return Err(WireError::Unexpected(other)),
+        }
+        // 2 — the cancel notification.
+        match read_frame(&mut self.stream).await? {
+            WireMessage::ErrorMsg { code: 5, .. } => {}
+            other => return Err(WireError::Unexpected(other)),
+        }
+        // 3 — the closing Bye. Tolerate EOF here (server
+        // may already have closed the half).
+        match read_frame(&mut self.stream).await {
+            Ok(WireMessage::Bye) => Ok(()),
+            Ok(other)             => Err(WireError::Unexpected(other)),
+            Err(WireError::Closed) => Ok(()),
+            Err(e)                => Err(e),
+        }
+    }
 }
 
 async fn handshake_client<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2452,6 +2496,73 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0360: WireClient cancel helpers ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_cancel_self_runs_the_full_shutdown_handshake() {
+        // ADR 0360 — cancel_self() consumes the client,
+        // sends a self-targeted Cancel frame, and drains
+        // the three-frame server reply
+        // (Command(0), ErrorMsg(5), Bye) with a clean
+        // Ok on success. The session ends up tagged
+        // "client" in audit (regression guard for ADR
+        // 0359).
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let client = WireClient::connect(addr, "a").await.unwrap();
+        client.cancel_self().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let cancel = entries.iter()
+            .find(|e| e["action"] == "session_cancel")
+            .expect("session_cancel entry present");
+        assert_eq!(cancel["cancel_cause"].as_str(), Some("client"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_cancel_other_session_returns_ack() {
+        // ADR 0360 — cancel(other) sends a cross-
+        // session Cancel frame and returns the ack
+        // without consuming the client. The target
+        // session's handler flips its own flag and
+        // shuts down independently.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle_1 = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let target = WireClient::connect(addr, "t").await.unwrap();
+        let target_session = target.session();
+        // The SERVER needs a second listener accept
+        // for the control client. Bind a new one.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let s3 = server.clone();
+        let server_handle_2 = tokio::spawn(async move { s3.serve_one(&listener2).await });
+        let mut control = WireClient::connect(addr2, "c").await.unwrap();
+        let ack = control.cancel(target_session).await.unwrap();
+        match ack {
+            WireMessage::Command { affected: 0 } => {}
+            other => panic!("expected Command(0) ack, got {other:?}"),
+        }
+        control.bye().await.unwrap();
+        // The target's next read observes close.
+        drop(target);
+        let _ = server_handle_1.await;
+        let _ = server_handle_2.await;
     }
 
     // ---------- ADR 0359: cancel_cause attribution ----------
