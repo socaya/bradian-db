@@ -480,7 +480,7 @@ impl WireServer {
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
         self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None, None, None, None);
+            None, None, None, None, None, None);
 
         // ADR 0346 — register this session's cancellation
         // flag. `CancelGuard` removes the entry on drop
@@ -510,19 +510,19 @@ impl WireServer {
                 }).await;
                 let _ = write_frame(&mut stream, &WireMessage::Bye).await;
                 self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None, None, None, None);
+                    &format!("session={session}"), None, None, None, None, None, None);
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None, None, None, None);
+                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None);
                     return Ok(());
                 }
                 Err(e) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None);
+                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None);
                     return Err(e);
                 }
             };
@@ -540,7 +540,7 @@ impl WireServer {
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone(), elapsed_ms(), None, None);
+                            fp.clone(), elapsed_ms(), None, None, None);
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -562,6 +562,16 @@ impl WireServer {
                             let rows: Vec<Vec<WireValue>> = rows.into_iter()
                                 .map(|r| r.into_iter().map(WireValue::from).collect())
                                 .collect();
+                            // ADR 0356 — compute payload
+                            // bytes once, outside the
+                            // memory-pressure branch, so
+                            // audit always carries
+                            // bytes_emitted (not just when
+                            // a harness is installed).
+                            let payload_bytes: u64 =
+                                (columns.iter().map(|c| c.len()).sum::<usize>()
+                                    + rows.iter().flatten()
+                                        .map(wire_value_bytes).sum::<usize>()) as u64;
                             // ADR 0337 — admit the result
                             // set against the memory
                             // pressure harness before
@@ -569,16 +579,19 @@ impl WireServer {
                             // a typed ErrorMsg and keep the
                             // session alive.
                             let maybe_guard = if let Some(h) = &self.memory_pressure {
-                                let bytes: usize = columns.iter().map(|c| c.len()).sum::<usize>()
-                                    + rows.iter().flatten()
-                                        .map(wire_value_bytes).sum::<usize>();
-                                match h.admit(bytes) {
+                                match h.admit(payload_bytes as usize) {
                                     Ok(g) => Some(g),
                                     Err(e) => {
                                         let msg = format!("{e}");
+                                        // ADR 0356 — pressure_deny
+                                        // audits the bytes the
+                                        // handler was about to
+                                        // admit, so operators see
+                                        // *what size* got refused.
                                         self.audit_record(&who, "pressure_deny",
                                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                                            fp.clone(), elapsed_ms(), None, None);
+                                            fp.clone(), elapsed_ms(), None, None,
+                                            Some(payload_bytes));
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         continue;
@@ -609,7 +622,8 @@ impl WireServer {
                                 Some(format!("rows={rows_returned}; sql={}",
                                     truncate_sql(&sql))),
                                 fp.clone(), elapsed_ms(),
-                                Some(rows_returned as u64), None);
+                                Some(rows_returned as u64), None,
+                                Some(payload_bytes));
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
@@ -617,14 +631,14 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, Some(affected));
+                                fp.clone(), elapsed_ms(), None, Some(affected), None);
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
                             self.audit_record(&who, "execute_error",
                                 &audit_target_of(&sql),
                                 Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, None);
+                                fp.clone(), elapsed_ms(), None, None, None);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -633,7 +647,7 @@ impl WireServer {
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None, None, None, None);
+                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None);
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
@@ -664,6 +678,7 @@ impl WireServer {
         duration_ms: Option<u64>,
         rows_returned: Option<u64>,
         affected_rows: Option<u64>,
+        bytes_emitted: Option<u64>,
     ) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
@@ -679,6 +694,7 @@ impl WireServer {
                 duration_ms,
                 rows_returned,
                 affected_rows,
+                bytes_emitted,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the
@@ -2255,6 +2271,102 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0356: bytes_emitted on audit ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_bytes_emitted_is_populated_on_execute_rows() {
+        // ADR 0356 — execute_rows carries structured
+        // bytes_emitted: sum of column-name bytes plus
+        // per-cell byte cost. Other actions omit it.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(7, 700)"
+        ).await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec_rows = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+        let bytes = exec_rows["bytes_emitted"].as_u64()
+            .expect("execute_rows must carry bytes_emitted");
+        // Column names "id" + "value" = 7 bytes;
+        // two rows of two Int64 cells = 4 * 8 = 32
+        // bytes. Lower bound guards the fix; upper
+        // bound catches runaway accounting.
+        assert!((7..=1024).contains(&bytes),
+            "bytes_emitted out of expected range: {bytes}");
+
+        let exec_cmd = entries.iter()
+            .find(|e| e["action"] == "execute_command")
+            .expect("execute_command entry present");
+        assert!(exec_cmd.get("bytes_emitted").is_none(),
+            "execute_command must not carry bytes_emitted");
+
+        for action in ["session_open", "session_close"] {
+            let e = entries.iter().find(|e| e["action"] == action).unwrap();
+            assert!(e.get("bytes_emitted").is_none(),
+                "{action} must not carry bytes_emitted");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_bytes_emitted_populated_on_pressure_deny() {
+        // ADR 0356 — pressure_deny also carries the
+        // payload bytes that *would* have been emitted
+        // if admission had succeeded, so operators can
+        // tell which refusals were close to the
+        // budget vs catastrophically over.
+        use bradian_relational::memory_pressure::{
+            FixedBudget, MemoryPressureHarness,
+        };
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Tiny budget to force the refusal.
+        let harness = Arc::new(MemoryPressureHarness::new(FixedBudget::new(4)));
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()))
+            .with_memory_pressure(harness);
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        // This SELECT's payload exceeds 4 bytes.
+        let reply = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        // Expect an ErrorMsg(4), not a RowSet.
+        match reply {
+            WireMessage::ErrorMsg { code, .. } => assert_eq!(code, 4),
+            other => panic!("expected ErrorMsg(4), got {other:?}"),
+        }
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let deny = entries.iter()
+            .find(|e| e["action"] == "pressure_deny")
+            .expect("pressure_deny entry present");
+        let bytes = deny["bytes_emitted"].as_u64()
+            .expect("pressure_deny must carry bytes_emitted");
+        assert!(bytes > 4, "payload bytes {bytes} must exceed budget 4");
     }
 
     // ---------- ADR 0355: structured row counts in audit ----------

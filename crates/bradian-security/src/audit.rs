@@ -38,6 +38,14 @@ pub struct AuditEntry {
     /// absent on every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affected_rows: Option<u64>,
+    /// ADR 0356 — payload bytes the wire handler
+    /// serialised for emission (sum of column-name
+    /// bytes plus per-cell byte cost). Present on
+    /// `execute_rows` and `pressure_deny` (the refusal
+    /// case still knows the payload it was about to
+    /// admit); absent on every other action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_emitted: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -91,6 +99,7 @@ mod tests {
             duration_ms: None,
             rows_returned: None,
             affected_rows: None,
+            bytes_emitted: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -116,6 +125,7 @@ mod tests {
             duration_ms: Some(42),
             rows_returned: None,
             affected_rows: None,
+            bytes_emitted: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -127,6 +137,7 @@ mod tests {
             duration_ms: None,
             rows_returned: None,
             affected_rows: None,
+            bytes_emitted: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -162,6 +173,7 @@ mod tests {
             duration_ms: Some(5),
             rows_returned: Some(1234),
             affected_rows: None,
+            bytes_emitted: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -173,6 +185,7 @@ mod tests {
             duration_ms: Some(3),
             rows_returned: None,
             affected_rows: Some(7),
+            bytes_emitted: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
