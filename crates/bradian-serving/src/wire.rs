@@ -287,11 +287,47 @@ pub struct WireServer {
     /// authenticated statement writes a
     /// `bradian_security::AuditEntry` record.
     audit: Option<Arc<bradian_security::AuditLog>>,
-    /// ADR 0346 — cooperative cancellation registry.
-    /// Keyed by session id; the flag is set by
-    /// `cancel_session` or by a `Cancel` wire message.
+    /// ADR 0346 + 0359 — cooperative cancellation
+    /// registry. Keyed by session id; each entry holds
+    /// both a bool flag (ADR 0346) and a cause tag
+    /// (ADR 0359: admin / client / deadline).
     cancellations:
-        Arc<parking_lot::Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>>,
+        Arc<parking_lot::Mutex<std::collections::HashMap<u64, Arc<CancelHandle>>>>,
+}
+
+/// ADR 0359 — cancellation attribution. The `flag`
+/// Arc is shared with `ScanControl::with_shared_cancel`
+/// (ADR 0351); the `cause` Arc is written by the
+/// cancelling path before the flag flips.
+#[derive(Debug)]
+pub(crate) struct CancelHandle {
+    pub(crate) flag:  Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) cause: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl CancelHandle {
+    pub(crate) fn new() -> Self {
+        Self {
+            flag:  Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cause: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        }
+    }
+    /// ADR 0359 — set cause then flip the flag.
+    pub(crate) fn cancel_with_cause(&self, cause: u8) {
+        self.cause.store(cause, std::sync::atomic::Ordering::SeqCst);
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn cause_str(&self) -> &'static str {
+        match self.cause.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => "admin",
+            2 => "client",
+            3 => "deadline",
+            _ => "unknown",
+        }
+    }
 }
 
 impl std::fmt::Debug for WireServer {
@@ -320,9 +356,20 @@ impl WireServer {
     /// found; `false` means the session has already
     /// closed (or never existed).
     pub fn cancel_session(&self, session: u64) -> bool {
+        self.cancel_session_with_cause(session, 1 /* admin */)
+    }
+
+    /// ADR 0359 — internal cancel entrypoint that
+    /// records the attribution cause before flipping
+    /// the flag. Cause codes: 1 admin, 2 client, 3
+    /// deadline. Callers outside this crate go through
+    /// `cancel_session` (admin cause).
+    pub(crate) fn cancel_session_with_cause(
+        &self, session: u64, cause: u8,
+    ) -> bool {
         let g = self.cancellations.lock();
-        if let Some(flag) = g.get(&session) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = g.get(&session) {
+            handle.cancel_with_cause(cause);
             true
         } else { false }
     }
@@ -333,8 +380,7 @@ impl WireServer {
     /// directly for lower overhead.
     pub fn is_session_cancelled(&self, session: u64) -> bool {
         let g = self.cancellations.lock();
-        g.get(&session).map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap_or(false)
+        g.get(&session).map(|h| h.is_cancelled()).unwrap_or(false)
     }
 
     /// ADR 0337 — install a `MemoryPressureHarness` that
@@ -496,16 +542,22 @@ impl WireServer {
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
         self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None, None, None, None, None, None);
+            None, None, None, None, None, None, None, None);
 
-        // ADR 0346 — register this session's cancellation
-        // flag. `CancelGuard` removes the entry on drop
-        // so a closed session doesn't leak its slot.
-        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.cancellations.lock().insert(session, cancel_flag.clone());
+        // ADR 0346 + 0359 — register this session's
+        // cancellation handle. The handle holds both
+        // the flag bit (shared with `ScanControl` per
+        // ADR 0351) and the cause tag written by
+        // whichever path triggers the cancel.
+        // `CancelGuard` removes the entry on drop so a
+        // closed session doesn't leak its slot.
+        let handle = Arc::new(CancelHandle::new());
+        self.cancellations.lock().insert(session, handle.clone());
+        let cancel_flag = handle.flag.clone();
+        let handle_for_cause = handle.clone();
         struct CancelGuard {
             map: Arc<parking_lot::Mutex<
-                std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>>,
+                std::collections::HashMap<u64, Arc<CancelHandle>>>>,
             session: u64,
         }
         impl Drop for CancelGuard {
@@ -525,20 +577,25 @@ impl WireServer {
                     message: format!("session {session} cancelled"),
                 }).await;
                 let _ = write_frame(&mut stream, &WireMessage::Bye).await;
+                // ADR 0359 — attribute the cancel in
+                // audit. Writers of the flag publish
+                // their cause before flipping the bit.
+                let cause = Some(handle_for_cause.cause_str().to_string());
                 self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None, None, None, None, None, None);
+                    &format!("session={session}"), None, None, None, None, None, None, None,
+                    cause);
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None, None);
+                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None, None, None);
                     return Ok(());
                 }
                 Err(e) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None, None);
+                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None, None, None);
                     return Err(e);
                 }
             };
@@ -563,18 +620,19 @@ impl WireServer {
                     let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let deadline_task = deadline_ms.map(|ms| {
                         let completed = completed.clone();
-                        let cancel = cancel_flag.clone();
+                        let handle = handle.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                             if !completed.load(std::sync::atomic::Ordering::SeqCst) {
-                                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                                // ADR 0359 — deadline cause = 3.
+                                handle.cancel_with_cause(3);
                             }
                         })
                     });
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone(), elapsed_ms(), None, None, None, deadline_ms);
+                            fp.clone(), elapsed_ms(), None, None, None, deadline_ms, None);
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -625,7 +683,7 @@ impl WireServer {
                                         self.audit_record(&who, "pressure_deny",
                                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
                                             fp.clone(), elapsed_ms(), None, None,
-                                            Some(payload_bytes), deadline_ms);
+                                            Some(payload_bytes), deadline_ms, None);
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         // ADR 0357 — statement finished (as a
@@ -662,7 +720,7 @@ impl WireServer {
                                     truncate_sql(&sql))),
                                 fp.clone(), elapsed_ms(),
                                 Some(rows_returned as u64), None,
-                                Some(payload_bytes), deadline_ms);
+                                Some(payload_bytes), deadline_ms, None);
                             // ADR 0357 — statement complete.
                             completed.store(true, std::sync::atomic::Ordering::SeqCst);
                             if let Some(h) = deadline_task { h.abort(); }
@@ -674,14 +732,14 @@ impl WireServer {
                                 Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
                                 fp.clone(), elapsed_ms(), None, Some(affected), None,
-                                deadline_ms);
+                                deadline_ms, None);
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
                             self.audit_record(&who, "execute_error",
                                 &audit_target_of(&sql),
                                 Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, None, None, deadline_ms);
+                                fp.clone(), elapsed_ms(), None, None, None, deadline_ms, None);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -697,19 +755,20 @@ impl WireServer {
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None, None);
+                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None, None, None);
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
-                    // ADR 0346 — a Cancel for THIS session
-                    // flips the local flag; a Cancel for
-                    // ANOTHER session routes through the
-                    // registry so a client-held control
-                    // channel can cancel its peer.
+                    // ADR 0346 + 0359 — a Cancel for THIS
+                    // session flips the local handle with
+                    // "client" cause; a Cancel for ANOTHER
+                    // session routes through the registry
+                    // with "client" cause so a client-held
+                    // control channel can cancel its peer.
                     if target == session {
-                        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        handle.cancel_with_cause(2 /* client */);
                     } else {
-                        let _ = self.cancel_session(target);
+                        let _ = self.cancel_session_with_cause(target, 2 /* client */);
                     }
                     write_frame(&mut stream, &WireMessage::Command { affected: 0 }).await?;
                 }
@@ -730,6 +789,7 @@ impl WireServer {
         affected_rows: Option<u64>,
         bytes_emitted: Option<u64>,
         deadline_ms: Option<u64>,
+        cancel_cause: Option<String>,
     ) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
@@ -747,6 +807,7 @@ impl WireServer {
                 affected_rows,
                 bytes_emitted,
                 deadline_ms,
+                cancel_cause,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the
@@ -2391,6 +2452,96 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0359: cancel_cause attribution ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_cancel_entry_attributes_admin_cause() {
+        // ADR 0359 — an admin-side cancel_session call
+        // tags the cancel as "admin" on the audit entry.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        assert!(server.cancel_session(session));
+        // Nudge the read loop so it observes the flag at
+        // the top of its next iteration.
+        let reply = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        if !matches!(&reply, WireMessage::ErrorMsg { code: 5, .. }) {
+            let _ = read_frame(&mut tokio::io::BufReader::new(
+                &mut client_stream_of(&mut client))).await.unwrap();
+        }
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let cancel = entries.iter()
+            .find(|e| e["action"] == "session_cancel")
+            .expect("session_cancel entry present");
+        assert_eq!(cancel["cancel_cause"].as_str(), Some("admin"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_cancel_entry_attributes_client_cause() {
+        // ADR 0359 — a client-issued Cancel frame for
+        // the current session tags the cancel as
+        // "client" on the audit entry.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        // Self-targeted Cancel frame. Server acks with
+        // Command(0), then its next loop iteration
+        // writes ErrorMsg(5) + Bye.
+        write_frame(client_stream_of(&mut client),
+            &WireMessage::Cancel { session }).await.unwrap();
+        // Drain: ack, then ErrorMsg(5), then Bye.
+        for _ in 0..3 {
+            let _ = read_frame(&mut tokio::io::BufReader::new(
+                &mut client_stream_of(&mut client))).await;
+        }
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let cancel = entries.iter()
+            .find(|e| e["action"] == "session_cancel")
+            .expect("session_cancel entry present");
+        assert_eq!(cancel["cancel_cause"].as_str(), Some("client"));
+    }
+
+    #[test]
+    fn cancel_handle_set_cause_then_flag_is_observable() {
+        // ADR 0359 — unit: cancel_with_cause writes
+        // cause then flag; a reader observing
+        // is_cancelled=true sees the matching cause
+        // string. Also verifies `unknown` path for
+        // the degenerate case where the flag is
+        // flipped without a cause (shouldn't happen
+        // via the public API but is defensive).
+        let h = Arc::new(CancelHandle::new());
+        assert!(!h.is_cancelled());
+        assert_eq!(h.cause_str(), "unknown");
+        h.cancel_with_cause(3);
+        assert!(h.is_cancelled());
+        assert_eq!(h.cause_str(), "deadline");
     }
 
     // ---------- ADR 0358: deadline_ms on audit ----------

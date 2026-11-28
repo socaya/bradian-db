@@ -54,6 +54,14 @@ pub struct AuditEntry {
     /// absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// ADR 0359 — attribution of a cancellation.
+    /// Present on `session_cancel` entries; one of
+    /// `"admin"` (admin-side `WireServer::cancel_session`),
+    /// `"client"` (incoming `WireMessage::Cancel` frame),
+    /// `"deadline"` (ADR 0357 statement timeout fired).
+    /// Absent on every other action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_cause: Option<String>,
 }
 
 #[derive(Debug)]
@@ -109,6 +117,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             deadline_ms: None,
+            cancel_cause: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -136,6 +145,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             deadline_ms: None,
+            cancel_cause: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -149,6 +159,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             deadline_ms: None,
+            cancel_cause: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -186,6 +197,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             deadline_ms: None,
+            cancel_cause: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -199,6 +211,7 @@ mod tests {
             affected_rows: Some(7),
             bytes_emitted: None,
             deadline_ms: None,
+            cancel_cause: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
