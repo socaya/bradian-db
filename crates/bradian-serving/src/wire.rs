@@ -177,7 +177,23 @@ fn wire_value_bytes(v: &WireValue) -> usize {
 pub enum WireMessage {
     Hello    { version: u32, principal: String },
     HelloOk  { session: u64 },
-    Execute  { sql: String },
+    /// ADR 0357 — optional client-side statement deadline
+    /// in whole milliseconds. When present and the statement
+    /// doesn't complete within the deadline, the handler
+    /// flips the session's shared cancel flag (same flag
+    /// ADR 0351 shares with `ScanControl`). A mid-scan
+    /// deadline fires immediately via the scan's
+    /// cancel-check path; a between-statement deadline
+    /// fires at the next read-loop iteration. In both
+    /// cases the session ends with `ErrorMsg(code=5)` then
+    /// `Bye`, same as any other ADR 0346 cancellation.
+    /// Absence (or deserialise of a legacy frame without
+    /// the field) means no deadline is set for this statement.
+    Execute  {
+        sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+    },
     /// ADR 0340 — `column_types` carries one `WireType`
     /// per entry in `columns`, best-effort inferred from
     /// the row data (or `Unknown` on empty / all-null).
@@ -527,7 +543,7 @@ impl WireServer {
                 }
             };
             match req {
-                WireMessage::Execute { sql } => {
+                WireMessage::Execute { sql, deadline_ms } => {
                     let fp = Some(sql_fingerprint(&sql));
                     // ADR 0354 — stamp the start of Execute
                     // processing so each Execute-path audit
@@ -537,6 +553,24 @@ impl WireServer {
                     let elapsed_ms = || -> Option<u64> {
                         Some(start.elapsed().as_millis() as u64)
                     };
+                    // ADR 0357 — if the client supplied a
+                    // deadline, spawn a timer that flips
+                    // the shared cancel flag when it
+                    // expires AND the statement hasn't
+                    // completed. `completed` guards against
+                    // a late-firing timer terminating the
+                    // session after a fast statement.
+                    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let deadline_task = deadline_ms.map(|ms| {
+                        let completed = completed.clone();
+                        let cancel = cancel_flag.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            if !completed.load(std::sync::atomic::Ordering::SeqCst) {
+                                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        })
+                    });
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
@@ -594,6 +628,11 @@ impl WireServer {
                                             Some(payload_bytes));
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
+                                        // ADR 0357 — statement finished (as a
+                                        // refusal); mark completion and cancel
+                                        // the deadline watcher.
+                                        completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        if let Some(h) = deadline_task { h.abort(); }
                                         continue;
                                     }
                                 }
@@ -624,6 +663,9 @@ impl WireServer {
                                 fp.clone(), elapsed_ms(),
                                 Some(rows_returned as u64), None,
                                 Some(payload_bytes));
+                            // ADR 0357 — statement complete.
+                            completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(h) = deadline_task { h.abort(); }
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
@@ -643,6 +685,13 @@ impl WireServer {
                         }
                     }};
                     write_frame(&mut stream, &reply).await?;
+                    // ADR 0357 — statement completed; mark
+                    // the flag so a late-firing deadline
+                    // timer doesn't flip the shared cancel
+                    // bit, and abort the task if it's
+                    // still alive.
+                    completed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(h) = deadline_task { h.abort(); }
                 }
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
@@ -793,7 +842,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WireClientT<S> {
     pub fn session(&self) -> u64 { self.session }
 
     pub async fn execute(&mut self, sql: &str) -> WireResult<WireMessage> {
-        write_frame(&mut self.stream, &WireMessage::Execute { sql: sql.into() }).await?;
+        write_frame(&mut self.stream,
+            &WireMessage::Execute { sql: sql.into(), deadline_ms: None }).await?;
+        read_frame(&mut self.stream).await
+    }
+
+    /// ADR 0357 — issue an `Execute` with a statement
+    /// deadline. If the server doesn't finish within the
+    /// deadline, it flips the session's shared cancel
+    /// flag; the session ends with `ErrorMsg { code: 5 }`
+    /// + `Bye`, same as any other ADR 0346 cancellation.
+    pub async fn execute_with_deadline(
+        &mut self, sql: &str, deadline_ms: u64,
+    ) -> WireResult<WireMessage> {
+        write_frame(&mut self.stream,
+            &WireMessage::Execute { sql: sql.into(), deadline_ms: Some(deadline_ms) }).await?;
         read_frame(&mut self.stream).await
     }
 
@@ -962,7 +1025,8 @@ mod tests {
         });
         let mut stream = TcpStream::connect(addr).await.unwrap();
         write_frame(&mut stream, &WireMessage::Execute {
-            sql: "SELECT value FROM t.public.items WHERE id = 1".into() })
+            sql: "SELECT value FROM t.public.items WHERE id = 1".into(),
+            deadline_ms: None })
             .await.unwrap();
         let outcome = server_handle.await.unwrap();
         assert!(matches!(outcome, Err(WireError::Handshake(_))), "got {outcome:?}");
@@ -2267,6 +2331,59 @@ mod tests {
         match reply {
             WireMessage::RowSet { column_types, .. } =>
                 assert_eq!(column_types, vec![WireType::Int64]),
+            other => panic!("expected RowSet, got {other:?}"),
+        }
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0357: client-side statement deadline ----------
+
+    #[test]
+    fn execute_frame_without_deadline_round_trips_against_legacy_shape() {
+        // ADR 0357 — a server-side JSON frame missing
+        // the new `deadline_ms` key must deserialise to
+        // `None` so pre-0357 clients keep working.
+        let legacy = r#"{"type":"execute","sql":"SELECT 1"}"#;
+        let msg: WireMessage = serde_json::from_str(legacy).unwrap();
+        match msg {
+            WireMessage::Execute { sql, deadline_ms } => {
+                assert_eq!(sql, "SELECT 1");
+                assert_eq!(deadline_ms, None);
+            }
+            other => panic!("expected Execute, got {other:?}"),
+        }
+        // And: an Execute with None omits the field on
+        // the wire.
+        let encoded = serde_json::to_string(&WireMessage::Execute {
+            sql: "SELECT 1".into(), deadline_ms: None }).unwrap();
+        assert!(!encoded.contains("deadline_ms"),
+            "legacy frame must not include deadline_ms: {encoded}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_with_deadline_happy_path_returns_rows_without_cancel() {
+        // ADR 0357 — a comfortable deadline on a fast
+        // SELECT still returns rows normally; the
+        // deadline timer is aborted before it fires.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let server_handle = tokio::spawn(async move { server.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let reply = client.execute_with_deadline(
+            "SELECT id FROM t.public.items", 10_000).await.unwrap();
+        match reply {
+            WireMessage::RowSet { rows, .. } => assert_eq!(rows.len(), 2),
+            other => panic!("expected RowSet, got {other:?}"),
+        }
+        // A second statement proves the session wasn't
+        // cancelled by a late-firing deadline.
+        let reply2 = client.execute_with_deadline(
+            "SELECT id FROM t.public.items", 10_000).await.unwrap();
+        match reply2 {
+            WireMessage::RowSet { rows, .. } => assert_eq!(rows.len(), 2),
             other => panic!("expected RowSet, got {other:?}"),
         }
         client.bye().await.unwrap();
