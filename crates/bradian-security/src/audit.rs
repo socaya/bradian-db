@@ -46,6 +46,14 @@ pub struct AuditEntry {
     /// admit); absent on every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_emitted: Option<u64>,
+    /// ADR 0358 — client-attached statement deadline
+    /// (ADR 0357) echoed into audit so operators can
+    /// spot near-miss timeouts by comparing
+    /// `duration_ms` against `deadline_ms`. Present on
+    /// Execute-path actions when the client set one;
+    /// absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -100,6 +108,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            deadline_ms: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -126,6 +135,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            deadline_ms: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -138,6 +148,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            deadline_ms: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -174,6 +185,7 @@ mod tests {
             rows_returned: Some(1234),
             affected_rows: None,
             bytes_emitted: None,
+            deadline_ms: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -186,6 +198,7 @@ mod tests {
             rows_returned: None,
             affected_rows: Some(7),
             bytes_emitted: None,
+            deadline_ms: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();

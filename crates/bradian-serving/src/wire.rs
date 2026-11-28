@@ -496,7 +496,7 @@ impl WireServer {
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
         self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None, None, None, None, None);
+            None, None, None, None, None, None, None);
 
         // ADR 0346 — register this session's cancellation
         // flag. `CancelGuard` removes the entry on drop
@@ -526,19 +526,19 @@ impl WireServer {
                 }).await;
                 let _ = write_frame(&mut stream, &WireMessage::Bye).await;
                 self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None, None, None, None, None);
+                    &format!("session={session}"), None, None, None, None, None, None, None);
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None);
+                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None, None);
                     return Ok(());
                 }
                 Err(e) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None);
+                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None, None);
                     return Err(e);
                 }
             };
@@ -574,7 +574,7 @@ impl WireServer {
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone(), elapsed_ms(), None, None, None);
+                            fp.clone(), elapsed_ms(), None, None, None, deadline_ms);
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -625,7 +625,7 @@ impl WireServer {
                                         self.audit_record(&who, "pressure_deny",
                                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
                                             fp.clone(), elapsed_ms(), None, None,
-                                            Some(payload_bytes));
+                                            Some(payload_bytes), deadline_ms);
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         // ADR 0357 — statement finished (as a
@@ -662,7 +662,7 @@ impl WireServer {
                                     truncate_sql(&sql))),
                                 fp.clone(), elapsed_ms(),
                                 Some(rows_returned as u64), None,
-                                Some(payload_bytes));
+                                Some(payload_bytes), deadline_ms);
                             // ADR 0357 — statement complete.
                             completed.store(true, std::sync::atomic::Ordering::SeqCst);
                             if let Some(h) = deadline_task { h.abort(); }
@@ -673,14 +673,15 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, Some(affected), None);
+                                fp.clone(), elapsed_ms(), None, Some(affected), None,
+                                deadline_ms);
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
                             self.audit_record(&who, "execute_error",
                                 &audit_target_of(&sql),
                                 Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, None, None);
+                                fp.clone(), elapsed_ms(), None, None, None, deadline_ms);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -696,7 +697,7 @@ impl WireServer {
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None);
+                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None, None);
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
@@ -728,6 +729,7 @@ impl WireServer {
         rows_returned: Option<u64>,
         affected_rows: Option<u64>,
         bytes_emitted: Option<u64>,
+        deadline_ms: Option<u64>,
     ) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
@@ -744,6 +746,7 @@ impl WireServer {
                 rows_returned,
                 affected_rows,
                 bytes_emitted,
+                deadline_ms,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the
@@ -2388,6 +2391,46 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0358: deadline_ms on audit ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_execute_rows_echoes_client_deadline_and_omits_when_absent() {
+        // ADR 0358 — when the client attaches a
+        // deadline to Execute, execute_rows records
+        // it in the audit entry. A later statement
+        // without a deadline must OMIT the field.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        // First: with a 10s deadline (comfortably large).
+        let _ = client.execute_with_deadline(
+            "SELECT id FROM t.public.items", 10_000).await.unwrap();
+        // Second: no deadline at all.
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec_rows: Vec<_> = entries.iter()
+            .filter(|e| e["action"] == "execute_rows")
+            .collect();
+        assert_eq!(exec_rows.len(), 2);
+        assert_eq!(exec_rows[0]["deadline_ms"].as_u64(), Some(10_000),
+            "first execute should echo deadline_ms");
+        assert!(exec_rows[1].get("deadline_ms").is_none(),
+            "second execute (no deadline) must omit the field; got {:?}",
+            exec_rows[1]);
     }
 
     // ---------- ADR 0356: bytes_emitted on audit ----------
