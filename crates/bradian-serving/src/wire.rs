@@ -383,6 +383,23 @@ impl WireServer {
         g.get(&session).map(|h| h.is_cancelled()).unwrap_or(false)
     }
 
+    /// ADR 0361 — enumerate currently-registered session
+    /// ids in ascending order. Admin tooling calls this
+    /// before `cancel_session` to decide which to target;
+    /// without it, callers would have to guess session ids
+    /// since they're assigned by an atomic counter.
+    ///
+    /// The returned list is a snapshot — a session may
+    /// close between this call and a subsequent
+    /// `cancel_session`; callers must tolerate `false`
+    /// from `cancel_session` as a normal race outcome.
+    pub fn active_sessions(&self) -> Vec<u64> {
+        let g = self.cancellations.lock();
+        let mut out: Vec<u64> = g.keys().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
     /// ADR 0337 — install a `MemoryPressureHarness` that
     /// gates every `RowSet` emission. Before formatting
     /// rows into a wire frame, the handler admits the
@@ -2496,6 +2513,71 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0361: active_sessions() enumeration ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_sessions_lists_live_ids_and_drops_them_on_close() {
+        // ADR 0361 — active_sessions() returns the ids
+        // of all currently-registered sessions in
+        // ascending order. Ids come and go as clients
+        // connect and close.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        assert!(server.active_sessions().is_empty(),
+            "no clients yet → no active sessions");
+        // Spawn two serve_one tasks so two clients can
+        // connect.
+        let s1 = server.clone();
+        let h1 = tokio::spawn(async move { s1.serve_one(&listener).await });
+        let client_a = WireClient::connect(addr, "a").await.unwrap();
+        // Spin until the handler has registered the
+        // session; tokio's scheduler may not have run
+        // the handler's early audit_record yet.
+        let session_a = client_a.session();
+        for _ in 0..100 {
+            if server.active_sessions().contains(&session_a) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.active_sessions(), vec![session_a]);
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let s2 = server.clone();
+        let h2 = tokio::spawn(async move { s2.serve_one(&listener2).await });
+        let client_b = WireClient::connect(addr2, "b").await.unwrap();
+        let session_b = client_b.session();
+        for _ in 0..100 {
+            let ids = server.active_sessions();
+            if ids.len() == 2 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let ids = server.active_sessions();
+        assert_eq!(ids, {
+            let mut expected = vec![session_a, session_b];
+            expected.sort_unstable();
+            expected
+        }, "both sessions should be listed, got {ids:?}");
+
+        // Close one; it should disappear from the list.
+        client_a.bye().await.unwrap();
+        for _ in 0..100 {
+            if !server.active_sessions().contains(&session_a) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.active_sessions(), vec![session_b]);
+
+        client_b.bye().await.unwrap();
+        for _ in 0..100 {
+            if server.active_sessions().is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(server.active_sessions().is_empty());
+        let _ = h1.await;
+        let _ = h2.await;
     }
 
     // ---------- ADR 0360: WireClient cancel helpers ----------
