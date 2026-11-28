@@ -27,6 +27,17 @@ pub struct AuditEntry {
     /// where the measurement doesn't apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// ADR 0355 — count of rows emitted by a SELECT.
+    /// Present on `execute_rows`; absent on every other
+    /// action (including `execute_command` which reports
+    /// `affected_rows` instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_returned: Option<u64>,
+    /// ADR 0355 — count of rows affected by INSERT /
+    /// UPDATE / DELETE. Present on `execute_command`;
+    /// absent on every other action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_rows: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -78,6 +89,8 @@ mod tests {
             plan_fingerprint: Some("abc".into()),
             detail: None,
             duration_ms: None,
+            rows_returned: None,
+            affected_rows: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -101,6 +114,8 @@ mod tests {
             plan_fingerprint: Some("fp".into()),
             detail: None,
             duration_ms: Some(42),
+            rows_returned: None,
+            affected_rows: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -110,6 +125,8 @@ mod tests {
             plan_fingerprint: None,
             detail: None,
             duration_ms: None,
+            rows_returned: None,
+            affected_rows: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -122,5 +139,54 @@ mod tests {
         let b: AuditEntry = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(a.duration_ms, Some(42));
         assert_eq!(b.duration_ms, None);
+    }
+
+    #[test]
+    fn row_count_fields_round_trip_structurally() {
+        // ADR 0355 — rows_returned and affected_rows
+        // are structured integer fields, each tied to
+        // its own action (execute_rows vs
+        // execute_command). Neither appears on the
+        // other action's entry, and absent values are
+        // omitted from the JSON entirely.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let log = AuditLog::open(path.clone()).unwrap();
+        log.record(&AuditEntry {
+            timestamp_ms: 1,
+            principal_id: "alice".into(),
+            action: "execute_rows".into(),
+            target: "t.public.items".into(),
+            plan_fingerprint: None,
+            detail: None,
+            duration_ms: Some(5),
+            rows_returned: Some(1234),
+            affected_rows: None,
+        }).unwrap();
+        log.record(&AuditEntry {
+            timestamp_ms: 2,
+            principal_id: "alice".into(),
+            action: "execute_command".into(),
+            target: "t.public.items".into(),
+            plan_fingerprint: None,
+            detail: None,
+            duration_ms: Some(3),
+            rows_returned: None,
+            affected_rows: Some(7),
+        }).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("\"rows_returned\":1234"));
+        assert!(!lines[0].contains("affected_rows"));
+        assert!(lines[1].contains("\"affected_rows\":7"));
+        assert!(!lines[1].contains("rows_returned"));
+        // Round-trip.
+        let a: AuditEntry = serde_json::from_str(lines[0]).unwrap();
+        let b: AuditEntry = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(a.rows_returned, Some(1234));
+        assert_eq!(a.affected_rows, None);
+        assert_eq!(b.rows_returned, None);
+        assert_eq!(b.affected_rows, Some(7));
     }
 }

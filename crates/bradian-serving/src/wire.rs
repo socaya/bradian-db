@@ -480,7 +480,7 @@ impl WireServer {
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
         self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None, None);
+            None, None, None, None, None);
 
         // ADR 0346 — register this session's cancellation
         // flag. `CancelGuard` removes the entry on drop
@@ -510,19 +510,19 @@ impl WireServer {
                 }).await;
                 let _ = write_frame(&mut stream, &WireMessage::Bye).await;
                 self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None, None);
+                    &format!("session={session}"), None, None, None, None, None);
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None, None);
+                        &format!("session={session}"), Some("eof".into()), None, None, None, None);
                     return Ok(());
                 }
                 Err(e) => {
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None, None);
+                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None);
                     return Err(e);
                 }
             };
@@ -540,7 +540,7 @@ impl WireServer {
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, "authz_deny",
                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone(), elapsed_ms());
+                            fp.clone(), elapsed_ms(), None, None);
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -578,7 +578,7 @@ impl WireServer {
                                         let msg = format!("{e}");
                                         self.audit_record(&who, "pressure_deny",
                                             &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                                            fp.clone(), elapsed_ms());
+                                            fp.clone(), elapsed_ms(), None, None);
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         continue;
@@ -608,7 +608,8 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("rows={rows_returned}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms());
+                                fp.clone(), elapsed_ms(),
+                                Some(rows_returned as u64), None);
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
@@ -616,14 +617,14 @@ impl WireServer {
                                 &audit_target_of(&sql),
                                 Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms());
+                                fp.clone(), elapsed_ms(), None, Some(affected));
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
                             self.audit_record(&who, "execute_error",
                                 &audit_target_of(&sql),
                                 Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms());
+                                fp.clone(), elapsed_ms(), None, None);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -632,7 +633,7 @@ impl WireServer {
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
                     self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None, None);
+                        &format!("session={session}"), Some("bye".into()), None, None, None, None);
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
@@ -656,10 +657,13 @@ impl WireServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn audit_record(
         &self, principal_id: &str, action: &str, target: &str,
         detail: Option<String>, plan_fingerprint: Option<String>,
         duration_ms: Option<u64>,
+        rows_returned: Option<u64>,
+        affected_rows: Option<u64>,
     ) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
@@ -673,6 +677,8 @@ impl WireServer {
                 plan_fingerprint,
                 detail,
                 duration_ms,
+                rows_returned,
+                affected_rows,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the
@@ -2249,6 +2255,68 @@ mod tests {
         }
         client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0355: structured row counts in audit ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_rows_returned_and_affected_rows_are_structured_per_action() {
+        // ADR 0355 — execute_rows carries structured
+        // rows_returned; execute_command carries
+        // structured affected_rows. Each field is
+        // absent on the other action, and absent on
+        // session_open / session_close. This replaces
+        // the free-text `rows=N; sql=…` substring
+        // pattern as the primary data source — the
+        // detail string is kept for operators grep-ing
+        // by SQL but is no longer the only way to
+        // count rows.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        // fresh_engine seeded 2 rows into t.public.items.
+        let _ = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        // INSERT one row → affected_rows should be 1.
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(3, 300)"
+        ).await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+
+        let exec_rows = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+        assert_eq!(exec_rows["rows_returned"].as_u64(), Some(2));
+        assert!(exec_rows.get("affected_rows").is_none(),
+            "execute_rows must not carry affected_rows; got {exec_rows:?}");
+
+        let exec_cmd = entries.iter()
+            .find(|e| e["action"] == "execute_command")
+            .expect("execute_command entry present");
+        assert_eq!(exec_cmd["affected_rows"].as_u64(), Some(1));
+        assert!(exec_cmd.get("rows_returned").is_none(),
+            "execute_command must not carry rows_returned; got {exec_cmd:?}");
+
+        // Neither row-count field appears on
+        // session_open / session_close.
+        for action in ["session_open", "session_close"] {
+            let e = entries.iter().find(|e| e["action"] == action).unwrap();
+            assert!(e.get("rows_returned").is_none(),
+                "{action} must not carry rows_returned");
+            assert!(e.get("affected_rows").is_none(),
+                "{action} must not carry affected_rows");
+        }
     }
 
     // ---------- ADR 0354: audit duration_ms ----------
