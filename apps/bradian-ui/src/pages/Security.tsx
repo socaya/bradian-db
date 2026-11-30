@@ -1,7 +1,7 @@
 // Security & Audit — access grants, queries, exports, policy revisions.
 
 import { Pill } from '@/components/Pill';
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 
 interface Principal {
   id: string;
@@ -29,6 +29,8 @@ export function SecurityPage() {
           and administrative actions.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="`bradian-admin` for token registration; `tail -f audit.log | jq .` for live audit events" />
 
       <section className="panel">
         <div className="panel-head">

@@ -1,7 +1,16 @@
 // Settings — quotas, profiles, feature flags, retention.
+//
+// Honest state: this surface is a PREVIEW. None of the
+// inputs below persist; the backend doesn't yet expose
+// a /api/settings endpoint and the daemon's quotas /
+// flags are read from startup config, not the UI. The
+// controls render in their final shape so an operator
+// can see what's coming, with a prominent read-only
+// banner at the top (CLAUDE.md §2 — "explain incomplete
+// functionality accurately in README and UI").
 
-import { useState } from 'react';
 import { Pill } from '@/components/Pill';
+import { ReadOnlyBanner } from '@/components/States';
 
 interface FeatureFlag {
   key: string;
@@ -52,19 +61,19 @@ const QUOTAS: Quota[] = [
 ];
 
 export function SettingsPage() {
-  const [flags, setFlags] = useState(DEFAULTS);
-  const [quotas, setQuotas] = useState(QUOTAS);
-  const dirty = flags.some((f, i) => f.enabled !== DEFAULTS[i].enabled)
-    || quotas.some((q, i) => q.value !== QUOTAS[i].value);
+  const flags = DEFAULTS;
+  const quotas = QUOTAS;
   return (
     <div className="stack">
       <div>
         <h1>Settings</h1>
         <p className="page-sub">
           Query quotas, workload profiles, feature flags and retention windows. Changes
-          are versioned and validated before being applied.
+          will be versioned and validated before being applied once this surface is live.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="the server's startup config and `bradian-admin`" />
 
       <section className="panel">
         <div className="panel-head">
@@ -80,7 +89,7 @@ export function SettingsPage() {
             </tr>
           </thead>
           <tbody>
-            {flags.map((flag, i) => (
+            {flags.map((flag) => (
               <tr key={flag.key}>
                 <td className="mono">{flag.key}</td>
                 <td style={{ color: 'var(--text-secondary)' }}>{flag.description}</td>
@@ -96,13 +105,8 @@ export function SettingsPage() {
                     <input
                       type="checkbox"
                       checked={flag.enabled}
-                      onChange={(e) =>
-                        setFlags((prev) => {
-                          const next = [...prev];
-                          next[i] = { ...next[i], enabled: e.target.checked };
-                          return next;
-                        })
-                      }
+                      disabled
+                      readOnly
                     />
                     {flag.enabled ? 'enabled' : 'disabled'}
                   </label>
@@ -127,7 +131,7 @@ export function SettingsPage() {
             </tr>
           </thead>
           <tbody>
-            {quotas.map((q, i) => (
+            {quotas.map((q) => (
               <tr key={q.key}>
                 <td className="mono">{q.key}</td>
                 <td>{q.label}</td>
@@ -137,13 +141,8 @@ export function SettingsPage() {
                     style={{ width: 120, textAlign: 'right' }}
                     type="number"
                     value={q.value}
-                    onChange={(e) =>
-                      setQuotas((prev) => {
-                        const next = [...prev];
-                        next[i] = { ...next[i], value: Number(e.target.value) };
-                        return next;
-                      })
-                    }
+                    disabled
+                    readOnly
                   />
                 </td>
                 <td className="mono">{q.unit}</td>
@@ -152,15 +151,6 @@ export function SettingsPage() {
           </tbody>
         </table>
       </section>
-
-      <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
-        <button className="btn" disabled={!dirty}>
-          Discard
-        </button>
-        <button className="btn primary" disabled={!dirty}>
-          Validate &amp; apply
-        </button>
-      </div>
     </div>
   );
 }

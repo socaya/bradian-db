@@ -1,7 +1,7 @@
 // Reconciliation — site journal watermarks, gaps, conflicts and central acknowledgment
 //.
 
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 import { Pill } from '@/components/Pill';
 
 interface SiteCheckpoint {
@@ -23,6 +23,8 @@ export function ReconciliationPage() {
           A site is <em>healthy</em> when lag is small and no conflicts remain unresolved.
         </p>
       </div>
+
+      <ReadOnlyBanner />
 
       {SITES.length === 0 ? (
         <EmptyState

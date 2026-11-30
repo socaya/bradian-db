@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { Pill } from '@/components/Pill';
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 
 interface Source {
   id: string;
@@ -32,6 +32,8 @@ export function DataSourcesPage() {
           sources — the engine refuses unknown schemas.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="`bradian-admin` for source registration" />
 
       <div className="btn-row" style={{ justifyContent: 'space-between' }}>
         <input

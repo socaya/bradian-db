@@ -1,6 +1,6 @@
 // Materialized Views — dependencies, version, watermark, staleness.
 
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 import { Pill } from '@/components/Pill';
 
 export function MaterializedViewsPage() {
@@ -16,6 +16,8 @@ export function MaterializedViewsPage() {
           data + metadata revision, upstream watermark and a staleness classifier.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="`bradian-views` at the library level" />
 
       <section className="panel">
         <div className="panel-head">

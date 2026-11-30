@@ -112,3 +112,28 @@ export function StaleBanner({ ageMs }: { ageMs: number }) {
     </div>
   );
 }
+
+// A screen that renders controls which are NOT wired to the
+// backend in the current pre-release. The user sees the
+// planned shape of the feature but any input is a no-op.
+// Linked to CLAUDE.md §2 — "explain incomplete functionality
+// accurately in README and UI". A sibling `cli` prop points
+// operators at the working alternative when one exists.
+export function ReadOnlyBanner({ cli }: { cli?: string }) {
+  return (
+    <div className="state-line warn">
+      <Pill tone="warn">preview</Pill>
+      <div style={{ flex: 1 }}>
+        <div>
+          This screen is a preview of a planned feature. Inputs
+          are not persisted and buttons are disabled.
+        </div>
+        {cli && (
+          <div className="mono" style={{ marginTop: 2, fontSize: 'var(--fs-12)' }}>
+            Use {cli} in the meantime.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

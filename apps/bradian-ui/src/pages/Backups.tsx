@@ -1,7 +1,7 @@
 // Backups & Recovery — snapshots, log positions, restore checks.
 
 import { Pill } from '@/components/Pill';
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 
 interface Snapshot {
   id: string;
@@ -25,6 +25,8 @@ export function BackupsPage() {
           and restored with <code className="mono">bradian-admin restore-snapshot</code>.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="`bradian-admin export-snapshot` / `restore-snapshot`" />
 
       {SNAPSHOTS.length === 0 ? (
         <EmptyState

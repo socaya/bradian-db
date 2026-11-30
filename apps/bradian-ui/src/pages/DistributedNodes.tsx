@@ -1,7 +1,7 @@
 // Distributed Nodes — site/worker health, resources, fragments, availability.
 
 import { Pill } from '@/components/Pill';
-import { EmptyState } from '@/components/States';
+import { EmptyState, ReadOnlyBanner } from '@/components/States';
 
 interface NodeRow {
   id: string;
@@ -25,6 +25,8 @@ export function DistributedNodesPage() {
           declared capabilities, current fragment throughput and reconciliation lag.
         </p>
       </div>
+
+      <ReadOnlyBanner cli="`bradian-admin` for worker registration" />
 
       {NODES.length === 0 ? (
         <EmptyState
