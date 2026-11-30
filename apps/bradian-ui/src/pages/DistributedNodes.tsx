@@ -29,7 +29,7 @@ export function DistributedNodesPage() {
       {NODES.length === 0 ? (
         <EmptyState
           title="No workers registered"
-          description="The coordinator is reachable but no worker has joined. Register a worker through dap-admin or wire an InProcessWorker from your own crate."
+          description="The coordinator is reachable but no worker has joined. Register a worker through bradian-admin or wire an InProcessWorker from your own crate."
         />
       ) : (
         <section className="panel">

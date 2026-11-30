@@ -1,5 +1,5 @@
 // State primitives: loading, empty, offline, degraded, partial, permission-denied, stale,
-// conflicting, failed. DAP every screen handle these deliberately.
+// conflicting, failed. Bradian every screen handle these deliberately.
 
 import type { ReactNode } from 'react';
 import { Pill } from './Pill';

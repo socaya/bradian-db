@@ -1,5 +1,6 @@
-// Shapes mirror the Rust serde structs in dap-serving / dap-core / dap-planner /
-// dap-storage. Keep these aligned by hand; a codegen pass is a later iteration.
+// Shapes mirror the Rust serde structs in bradian-serving / bradian-core /
+// bradian-planner / bradian-storage. Keep these aligned by hand; a codegen
+// pass is a later iteration.
 
 export type ConsistencyMode =
   | 'EDGE_LATEST'

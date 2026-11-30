@@ -53,7 +53,7 @@ export function QueryWorkbenchPage() {
       <div>
         <h1>Query Workbench</h1>
         <p className="page-sub">
-          Author a semantic query in the DAP DSL. Run returns rows and provenance;
+          Author a semantic query in the Bradian DSL. Run returns rows and provenance;
           Explain shows the chosen plan. Policies are enforced server-side.
         </p>
       </div>

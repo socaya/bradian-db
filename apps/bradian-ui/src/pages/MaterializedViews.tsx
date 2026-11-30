@@ -4,7 +4,7 @@ import { EmptyState } from '@/components/States';
 import { Pill } from '@/components/Pill';
 
 export function MaterializedViewsPage() {
-  // The engine exposes materialised views through dap-views at the library level. A
+  // The engine exposes materialised views through bradian-views at the library level. A
   // dedicated /views listing endpoint is scheduled next; today operators discover views
   // via data products.
   return (

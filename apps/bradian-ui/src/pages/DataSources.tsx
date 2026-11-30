@@ -14,7 +14,7 @@ interface Source {
 }
 
 // The engine persists these in a side table (OPS-004 scope); meanwhile the operator
-// drives registration through dap-admin CLI and the UI lists what the server reports.
+// drives registration through bradian-admin CLI and the UI lists what the server reports.
 const STUB_SOURCES: Source[] = [];
 
 export function DataSourcesPage() {
@@ -52,7 +52,7 @@ export function DataSourcesPage() {
           description="Register a CSV file, JSONL stream, SQL CDC source or a DHIS2 metadata adapter through the admin CLI, then they will appear here."
           action={
             <code className="mono">
-              dap-admin load-dhis2-metadata --file bundle.json
+              bradian-admin load-dhis2-metadata --file bundle.json
             </code>
           }
         />

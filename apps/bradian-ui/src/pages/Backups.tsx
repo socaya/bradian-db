@@ -21,8 +21,8 @@ export function BackupsPage() {
         <h1>Backups &amp; Recovery</h1>
         <p className="page-sub">
           Immutable snapshots of partitions, their data revisions and restore targets.
-          Snapshots are created with <code className="mono">dap-admin export-snapshot</code>
-          and restored with <code className="mono">dap-admin restore-snapshot</code>.
+          Snapshots are created with <code className="mono">bradian-admin export-snapshot</code>
+          and restored with <code className="mono">bradian-admin restore-snapshot</code>.
         </p>
       </div>
 
@@ -30,7 +30,7 @@ export function BackupsPage() {
         <EmptyState
           title="No snapshots indexed"
           description="Snapshots live on disk under a directory the operator chooses; the indexer that enumerates them inside the admin app is the next deliverable."
-          action={<code className="mono">dap-admin export-snapshot --root /data --dataset D --partition P --out /snapshots/D-P-1</code>}
+          action={<code className="mono">bradian-admin export-snapshot --root /data --dataset D --partition P --out /snapshots/D-P-1</code>}
         />
       ) : (
         <section className="panel">
