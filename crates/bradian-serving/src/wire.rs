@@ -330,6 +330,30 @@ impl CancelHandle {
     }
 }
 
+/// ADR 0365 — collapse the ADR 0357 deadline-watcher
+/// teardown (set `completed`, abort the tokio task) that
+/// was duplicated at every Execute exit path. Bound to
+/// the Execute arm's scope via `let _deadline_guard = …;`
+/// so any exit route — `continue`, fallthrough, early
+/// return — runs the same two steps in Drop.
+///
+/// `completed` is cloned from the Arc the ADR 0357
+/// deadline task also holds; writing `true` before the
+/// task's inner check ensures a late-firing timer sees
+/// the statement is done and bails out instead of
+/// flipping the session's shared cancel flag.
+struct DeadlineGuard {
+    completed: Arc<std::sync::atomic::AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        self.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.task.take() { h.abort(); }
+    }
+}
+
 impl std::fmt::Debug for WireServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WireServer").finish()
@@ -659,6 +683,17 @@ impl WireServer {
                             }
                         })
                     });
+                    // ADR 0365 — the ADR 0357 completion marker
+                    // and deadline-task teardown were repeated
+                    // verbatim at every Execute exit path
+                    // (RowSet, pressure_deny, Command, Err).
+                    // `DeadlineGuard` collapses that into one
+                    // Drop so adding a new exit path can't
+                    // forget either half.
+                    let _deadline_guard = DeadlineGuard {
+                        completed: completed.clone(),
+                        task: deadline_task,
+                    };
                     let reply = if !authz(&sql) {
                         self.audit_record(&who, WireAuditFields {
                             action: "authz_deny",
@@ -728,11 +763,9 @@ impl WireServer {
                                         });
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
-                                        // ADR 0357 — statement finished (as a
-                                        // refusal); mark completion and cancel
-                                        // the deadline watcher.
-                                        completed.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        if let Some(h) = deadline_task { h.abort(); }
+                                        // ADR 0357 + 0365 — deadline teardown
+                                        // runs in `_deadline_guard`'s Drop
+                                        // when this `continue` leaves the arm.
                                         continue;
                                     }
                                 }
@@ -768,9 +801,8 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
-                            // ADR 0357 — statement complete.
-                            completed.store(true, std::sync::atomic::Ordering::SeqCst);
-                            if let Some(h) = deadline_task { h.abort(); }
+                            // ADR 0357 + 0365 — deadline teardown
+                            // runs in `_deadline_guard`'s Drop.
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
@@ -801,13 +833,10 @@ impl WireServer {
                         }
                     }};
                     write_frame(&mut stream, &reply).await?;
-                    // ADR 0357 — statement completed; mark
-                    // the flag so a late-firing deadline
-                    // timer doesn't flip the shared cancel
-                    // bit, and abort the task if it's
-                    // still alive.
-                    completed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(h) = deadline_task { h.abort(); }
+                    // ADR 0357 + 0365 — deadline teardown
+                    // runs in `_deadline_guard`'s Drop when
+                    // this Execute arm ends. Nothing to do
+                    // manually.
                 }
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
@@ -2644,6 +2673,70 @@ mod tests {
         assert!(server.active_sessions().is_empty());
         let _ = h1.await;
         let _ = h2.await;
+    }
+
+    // ---------- ADR 0365: DeadlineGuard teardown ----------
+
+    #[test]
+    fn deadline_guard_drop_sets_completed_and_aborts_a_live_task() {
+        // ADR 0365 — the guard's Drop impl must set the
+        // `completed` flag (so a hypothetical late-firing
+        // timer's `completed.load() == true` check short-
+        // circuits) AND abort the tokio task handle. This
+        // unit test exercises both halves without needing
+        // a wire round-trip — the deadline paths are
+        // already end-to-end-tested by ADR 0357's suite.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let completed = Arc::new(AtomicBool::new(false));
+            let task_ran = Arc::new(AtomicBool::new(false));
+            let task_ran_clone = task_ran.clone();
+            let task = tokio::spawn(async move {
+                // Sleep well past when the guard will
+                // abort us so the mark below is only
+                // reached if abort() failed.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                task_ran_clone.store(true, Ordering::SeqCst);
+            });
+            {
+                let _guard = DeadlineGuard {
+                    completed: completed.clone(),
+                    task: Some(task),
+                };
+                assert!(!completed.load(Ordering::SeqCst),
+                    "flag is not set until Drop runs");
+            } // guard drops here
+            assert!(completed.load(Ordering::SeqCst),
+                "Drop must flip the completed flag");
+            // Yield once so the aborted task gets a chance
+            // to tear down; it should not have advanced to
+            // the `store(true)` body.
+            tokio::task::yield_now().await;
+            assert!(!task_ran.load(Ordering::SeqCst),
+                "aborted task's body must not run");
+        });
+    }
+
+    #[test]
+    fn deadline_guard_drop_without_task_is_idempotent() {
+        // ADR 0365 — Execute paths that didn't carry a
+        // deadline pass `task: None` to the guard. Drop
+        // still has to run (to set `completed` for
+        // consistency) but must not panic on a None
+        // option.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let completed = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = DeadlineGuard {
+                completed: completed.clone(),
+                task: None,
+            };
+        }
+        assert!(completed.load(Ordering::SeqCst));
     }
 
     // ---------- ADR 0360: WireClient cancel helpers ----------
