@@ -558,8 +558,11 @@ impl WireServer {
         write_frame(&mut stream, &WireMessage::HelloOk { session }).await?;
 
         let who = principal_id.unwrap_or_else(|| "anonymous".to_string());
-        self.audit_record(&who, "session_open", &format!("session={session}"),
-            None, None, None, None, None, None, None, None);
+        self.audit_record(&who, WireAuditFields {
+            action: "session_open",
+            target: format!("session={session}"),
+            ..Default::default()
+        });
 
         // ADR 0346 + 0359 — register this session's
         // cancellation handle. The handle holds both
@@ -597,22 +600,32 @@ impl WireServer {
                 // ADR 0359 — attribute the cancel in
                 // audit. Writers of the flag publish
                 // their cause before flipping the bit.
-                let cause = Some(handle_for_cause.cause_str().to_string());
-                self.audit_record(&who, "session_cancel",
-                    &format!("session={session}"), None, None, None, None, None, None, None,
-                    cause);
+                self.audit_record(&who, WireAuditFields {
+                    action: "session_cancel",
+                    target: format!("session={session}"),
+                    cancel_cause: Some(handle_for_cause.cause_str().to_string()),
+                    ..Default::default()
+                });
                 return Ok(());
             }
             let req = match read_frame(&mut stream).await {
                 Ok(m) => m,
                 Err(WireError::Closed) => {
-                    self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("eof".into()), None, None, None, None, None, None, None);
+                    self.audit_record(&who, WireAuditFields {
+                        action: "session_close",
+                        target: format!("session={session}"),
+                        detail: Some("eof".into()),
+                        ..Default::default()
+                    });
                     return Ok(());
                 }
                 Err(e) => {
-                    self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some(format!("{e}")), None, None, None, None, None, None, None);
+                    self.audit_record(&who, WireAuditFields {
+                        action: "session_close",
+                        target: format!("session={session}"),
+                        detail: Some(format!("{e}")),
+                        ..Default::default()
+                    });
                     return Err(e);
                 }
             };
@@ -647,9 +660,15 @@ impl WireServer {
                         })
                     });
                     let reply = if !authz(&sql) {
-                        self.audit_record(&who, "authz_deny",
-                            &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                            fp.clone(), elapsed_ms(), None, None, None, deadline_ms, None);
+                        self.audit_record(&who, WireAuditFields {
+                            action: "authz_deny",
+                            target: audit_target_of(&sql),
+                            detail: Some(truncate_sql(&sql)),
+                            plan_fingerprint: fp.clone(),
+                            duration_ms: elapsed_ms(),
+                            deadline_ms,
+                            ..Default::default()
+                        });
                         WireMessage::ErrorMsg {
                             code: 3,
                             message: format!("authorization denied for statement: {sql}"),
@@ -697,10 +716,16 @@ impl WireServer {
                                         // handler was about to
                                         // admit, so operators see
                                         // *what size* got refused.
-                                        self.audit_record(&who, "pressure_deny",
-                                            &audit_target_of(&sql), Some(truncate_sql(&sql)),
-                                            fp.clone(), elapsed_ms(), None, None,
-                                            Some(payload_bytes), deadline_ms, None);
+                                        self.audit_record(&who, WireAuditFields {
+                                            action: "pressure_deny",
+                                            target: audit_target_of(&sql),
+                                            detail: Some(truncate_sql(&sql)),
+                                            plan_fingerprint: fp.clone(),
+                                            duration_ms: elapsed_ms(),
+                                            bytes_emitted: Some(payload_bytes),
+                                            deadline_ms,
+                                            ..Default::default()
+                                        });
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         // ADR 0357 — statement finished (as a
@@ -731,32 +756,47 @@ impl WireServer {
                             let reply = WireMessage::RowSet { columns, column_types, rows };
                             write_frame(&mut stream, &reply).await?;
                             drop(maybe_guard);  // release in-flight bytes
-                            self.audit_record(&who, "execute_rows",
-                                &audit_target_of(&sql),
-                                Some(format!("rows={rows_returned}; sql={}",
+                            self.audit_record(&who, WireAuditFields {
+                                action: "execute_rows",
+                                target: audit_target_of(&sql),
+                                detail: Some(format!("rows={rows_returned}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(),
-                                Some(rows_returned as u64), None,
-                                Some(payload_bytes), deadline_ms, None);
+                                plan_fingerprint: fp.clone(),
+                                duration_ms: elapsed_ms(),
+                                rows_returned: Some(rows_returned as u64),
+                                bytes_emitted: Some(payload_bytes),
+                                deadline_ms,
+                                ..Default::default()
+                            });
                             // ADR 0357 — statement complete.
                             completed.store(true, std::sync::atomic::Ordering::SeqCst);
                             if let Some(h) = deadline_task { h.abort(); }
                             continue;
                         }
                         Ok(SqlResultSet::Command { affected }) => {
-                            self.audit_record(&who, "execute_command",
-                                &audit_target_of(&sql),
-                                Some(format!("affected={affected}; sql={}",
+                            self.audit_record(&who, WireAuditFields {
+                                action: "execute_command",
+                                target: audit_target_of(&sql),
+                                detail: Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, Some(affected), None,
-                                deadline_ms, None);
+                                plan_fingerprint: fp.clone(),
+                                duration_ms: elapsed_ms(),
+                                affected_rows: Some(affected),
+                                deadline_ms,
+                                ..Default::default()
+                            });
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
-                            self.audit_record(&who, "execute_error",
-                                &audit_target_of(&sql),
-                                Some(format!("err={e}; sql={}", truncate_sql(&sql))),
-                                fp.clone(), elapsed_ms(), None, None, None, deadline_ms, None);
+                            self.audit_record(&who, WireAuditFields {
+                                action: "execute_error",
+                                target: audit_target_of(&sql),
+                                detail: Some(format!("err={e}; sql={}", truncate_sql(&sql))),
+                                plan_fingerprint: fp.clone(),
+                                duration_ms: elapsed_ms(),
+                                deadline_ms,
+                                ..Default::default()
+                            });
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -771,8 +811,12 @@ impl WireServer {
                 }
                 WireMessage::Bye => {
                     write_frame(&mut stream, &WireMessage::Bye).await?;
-                    self.audit_record(&who, "session_close",
-                        &format!("session={session}"), Some("bye".into()), None, None, None, None, None, None, None);
+                    self.audit_record(&who, WireAuditFields {
+                        action: "session_close",
+                        target: format!("session={session}"),
+                        detail: Some("bye".into()),
+                        ..Default::default()
+                    });
                     return Ok(());
                 }
                 WireMessage::Cancel { session: target } => {
@@ -797,26 +841,21 @@ impl WireServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn audit_record(
-        &self, principal_id: &str, action: &str, target: &str,
-        detail: Option<String>, plan_fingerprint: Option<String>,
-        duration_ms: Option<u64>,
-        rows_returned: Option<u64>,
-        affected_rows: Option<u64>,
-        bytes_emitted: Option<u64>,
-        deadline_ms: Option<u64>,
-        cancel_cause: Option<String>,
-    ) {
+    fn audit_record(&self, principal_id: &str, fields: WireAuditFields) {
         if let Some(log) = &self.audit {
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64).unwrap_or(0);
+            let WireAuditFields {
+                action, target, plan_fingerprint, detail,
+                duration_ms, rows_returned, affected_rows,
+                bytes_emitted, deadline_ms, cancel_cause,
+            } = fields;
             let entry = bradian_security::AuditEntry {
                 timestamp_ms: ts,
                 principal_id: principal_id.to_string(),
                 action: action.to_string(),
-                target: target.to_string(),
+                target,
                 plan_fingerprint,
                 detail,
                 duration_ms,
@@ -836,6 +875,33 @@ impl WireServer {
             }
         }
     }
+}
+
+/// ADR 0364 — the wire handler assembles audit entries
+/// through this builder struct instead of passing 11
+/// positional arguments. Each call site names only the
+/// fields it populates; `..Default::default()` handles
+/// the rest. Adding a new audit field in a future ADR
+/// now touches the one struct + the one or two call
+/// sites that know about the field, not every call
+/// site.
+///
+/// `action` is `&'static str` because every action name
+/// is a compile-time constant in this file; `target`
+/// stays `String` because it varies per SQL (built via
+/// `audit_target_of`).
+#[derive(Default)]
+struct WireAuditFields {
+    action: &'static str,
+    target: String,
+    plan_fingerprint: Option<String>,
+    detail: Option<String>,
+    duration_ms: Option<u64>,
+    rows_returned: Option<u64>,
+    affected_rows: Option<u64>,
+    bytes_emitted: Option<u64>,
+    deadline_ms: Option<u64>,
+    cancel_cause: Option<String>,
 }
 
 /// Clip SQL text to a reasonable audit-detail length so a
