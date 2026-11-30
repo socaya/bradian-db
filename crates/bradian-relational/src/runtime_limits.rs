@@ -47,14 +47,53 @@ pub enum ResourceError {
     GlobalBudget { resource: &'static str, actual: u64, limit: u64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ScanControl {
     limits: ScanLimits,
     cancelled: Arc<AtomicBool>,
+    /// ADR 0362 — test-only per-row hook. See
+    /// `install_row_hook`. The Arc<dyn Fn> is behind
+    /// `#[cfg(feature = "cancellation-test-hooks")]`
+    /// so production builds pay nothing for it.
+    #[cfg(feature = "cancellation-test-hooks")]
+    row_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ScanControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("ScanControl");
+        d.field("limits", &self.limits)
+            .field("cancelled", &self.cancelled);
+        #[cfg(feature = "cancellation-test-hooks")]
+        d.field("row_hook_installed", &self.row_hook.is_some());
+        d.finish()
+    }
 }
 impl Default for ScanControl { fn default() -> Self { Self::new(ScanLimits::default()) } }
 impl ScanControl {
-    pub fn new(limits: ScanLimits) -> Self { Self { limits, cancelled: Arc::new(AtomicBool::new(false)) } }
+    pub fn new(limits: ScanLimits) -> Self {
+        Self {
+            limits,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "cancellation-test-hooks")]
+            row_hook: None,
+        }
+    }
+
+    /// ADR 0362 — install a per-row hook called at the
+    /// top of `ScanMeter::row(bytes)` with the row index
+    /// (0-based). The hook may flip the shared cancel
+    /// flag — the standard pattern for deterministic
+    /// "cancel at row N" integration tests.
+    ///
+    /// Gated by the `cancellation-test-hooks` feature;
+    /// production builds don't carry the field or the
+    /// hot-path null-check.
+    #[cfg(feature = "cancellation-test-hooks")]
+    pub fn install_row_hook<F>(&mut self, hook: F)
+    where F: Fn(usize) + Send + Sync + 'static {
+        self.row_hook = Some(Arc::new(hook));
+    }
     /// ADR 0351 — construct a control with default scan
     /// limits but an EXTERNALLY-OWNED cancel flag. The
     /// wire handler shares its per-session
@@ -63,7 +102,12 @@ impl ScanControl {
     /// row-metered SELECT path observes the flip at its
     /// next `check()` and returns `ResourceError::Cancelled`.
     pub fn with_shared_cancel(flag: Arc<AtomicBool>) -> Self {
-        Self { limits: ScanLimits::default(), cancelled: flag }
+        Self {
+            limits: ScanLimits::default(),
+            cancelled: flag,
+            #[cfg(feature = "cancellation-test-hooks")]
+            row_hook: None,
+        }
     }
     /// ADR 0351 — expose the shared cancel flag so callers
     /// that want to wire additional sources (admin cancel,
@@ -80,7 +124,12 @@ impl ScanControl {
         if self.cancelled.load(Ordering::Relaxed) { Err(ResourceError::Cancelled) } else { Ok(()) }
     }
     pub(crate) fn cap_rows(&self, rows: usize) -> Self {
-        Self { limits: ScanLimits { max_rows: self.limits.max_rows.min(rows), ..self.limits }, cancelled: Arc::clone(&self.cancelled) }
+        Self {
+            limits: ScanLimits { max_rows: self.limits.max_rows.min(rows), ..self.limits },
+            cancelled: Arc::clone(&self.cancelled),
+            #[cfg(feature = "cancellation-test-hooks")]
+            row_hook: self.row_hook.clone(),
+        }
     }
     pub(crate) fn meter(&self) -> Result<ScanMeter<'_>, ResourceError> {
         self.check()?;
@@ -97,6 +146,14 @@ impl ScanMeter<'_> {
         Ok(())
     }
     pub(crate) fn row(&mut self, bytes: usize) -> Result<(), ResourceError> {
+        // ADR 0362 — fire the per-row test hook with
+        // the 0-based row index BEFORE the cancel check,
+        // so a hook that flips the shared cancel flag
+        // observes its effect on the same row it ran on.
+        #[cfg(feature = "cancellation-test-hooks")]
+        if let Some(hook) = &self.control.row_hook {
+            hook(self.rows);
+        }
         self.control.check()?;
         self.rows = self.rows.checked_add(1).filter(|value| *value <= self.control.limits.max_rows)
             .ok_or(ResourceError::Limit { resource: "rows", limit: self.control.limits.max_rows })?;

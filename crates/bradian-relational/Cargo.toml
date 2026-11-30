@@ -35,6 +35,15 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
 ] }
 
+[features]
+default = []
+# ADR 0362 — expose a per-row test hook on `ScanControl` so
+# integration tests can flip the shared cancel flag at a
+# deterministic row index. Not for production builds; the
+# hook's Arc load adds a null-check per row and breaks the
+# "no allocations outside the scan metering path" contract.
+cancellation-test-hooks = []
+
 [dev-dependencies]
 tempfile = { workspace = true }
 # ADR 0292 — vectorized SELECT path parity test. Dev-only until ADR 0293
