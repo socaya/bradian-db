@@ -3,6 +3,7 @@
 //! DDL is created with the existing G12 engine, then SQL domain registration
 //! is explicit. Existing legacy table stores are never silently migrated.
 
+use bradian_relational::DataType;
 use bradian_relational::domain_sql::DomainSqlEngine;
 use bradian_relational::sql::{SqlEngine, SqlError, SqlResultSet};
 use bradian_relational::typed_table::Value;
@@ -43,12 +44,12 @@ fn sql_two_table_commit_is_one_wal_record_and_survives_restart() {
             assert_eq!(s.execute("SELECT balance FROM banking.public.accounts WHERE id=10")?,
                 SqlResultSet::Rows {
                     columns: vec!["balance".into()],
-                    rows: vec![vec![Value::Int64(800)]], column_types: Vec::new(),
+                    rows: vec![vec![Value::Int64(800)]], column_types: vec![DataType::Int64],
                 });
             assert_eq!(s.execute("SELECT amount FROM banking.public.movements WHERE id=40")?,
                 SqlResultSet::Rows {
                     columns: vec!["amount".into()],
-                    rows: vec![vec![Value::Int64(-200)]], column_types: Vec::new(),
+                    rows: vec![vec![Value::Int64(-200)]], column_types: vec![DataType::Int64],
                 });
             s.execute("COMMIT")?;
             assert_eq!(s.last_commit_lsn(), Some(start + 1));
@@ -65,12 +66,12 @@ fn sql_two_table_commit_is_one_wal_record_and_survives_restart() {
         assert_eq!(session.execute("SELECT id,balance FROM banking.public.accounts")?,
             SqlResultSet::Rows {
                 columns: vec!["id".into(), "balance".into()],
-                rows: vec![vec![Value::Int64(10), Value::Int64(800)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(10), Value::Int64(800)]], column_types: vec![DataType::Int64, DataType::Int64],
             });
         assert_eq!(session.execute("SELECT account_id,amount FROM banking.public.movements")?,
             SqlResultSet::Rows {
                 columns: vec!["account_id".into(), "amount".into()],
-                rows: vec![vec![Value::Int64(10), Value::Int64(-200)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(10), Value::Int64(-200)]], column_types: vec![DataType::Int64, DataType::Int64],
             });
         session.execute("ROLLBACK")?;
         Ok(())
@@ -98,12 +99,14 @@ fn rollback_and_session_drop_abort_both_tables() {
         assert_eq!(session.execute("SELECT * FROM banking.public.accounts")?,
             SqlResultSet::Rows {
                 columns: vec!["id".into(), "balance".into()],
-                rows: vec![], column_types: Vec::new(),
+                rows: vec![],
+                column_types: vec![DataType::Int64, DataType::Int64],
             });
         assert_eq!(session.execute("SELECT * FROM banking.public.movements")?,
             SqlResultSet::Rows {
                 columns: vec!["id".into(), "account_id".into(), "amount".into()],
-                rows: vec![], column_types: Vec::new(),
+                rows: vec![],
+                column_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
             });
         Ok(())
     }).unwrap();
@@ -132,7 +135,7 @@ fn statement_error_discards_all_prior_changes_across_tables() {
         assert_eq!(session.execute("SELECT id FROM banking.public.movements")?,
             SqlResultSet::Rows {
                 columns: vec!["id".into()],
-                rows: vec![vec![Value::Int64(2)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(2)]], column_types: vec![DataType::Int64],
             });
         Ok(())
     }).unwrap();
@@ -165,12 +168,12 @@ fn sql_cross_table_update_and_delete_are_one_atomic_commit() {
         assert_eq!(session.execute("SELECT balance FROM banking.public.accounts WHERE id=3")?,
             SqlResultSet::Rows {
                 columns: vec!["balance".into()],
-                rows: vec![vec![Value::Int64(900)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(900)]], column_types: vec![DataType::Int64],
             });
         assert_eq!(session.execute("SELECT id FROM banking.public.movements")?,
             SqlResultSet::Rows {
                 columns: vec!["id".into()],
-                rows: vec![vec![Value::Int64(8)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(8)]], column_types: vec![DataType::Int64],
             });
         Ok(())
     }).unwrap();

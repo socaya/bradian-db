@@ -85,12 +85,23 @@ fn cast_text_to_int() {
 
 #[test]
 fn cast_bad_target_rejected() {
+    // The test's intent is "CAST rejects an unsupported
+    // target type keyword". VARCHAR used to be the chosen
+    // sentinel but ADR 0262 made the CAST target parser
+    // delegate to the shared `data_type` grammar, which
+    // accepts VARCHAR(n); a bare VARCHAR reaches the
+    // length-paren check inside the `varchar` arm and
+    // fails with SqlError::Syntax, not Unsupported. Use
+    // a keyword that genuinely doesn't match any arm in
+    // `Parser::data_type` so we exercise the final
+    // `_ => Unsupported` branch.
     let dir = tempdir().unwrap();
     let db = seed(dir.path());
     let err = db.execute(
-        "SELECT CAST(qty AS VARCHAR) FROM t.public.items WHERE id = 1"
+        "SELECT CAST(qty AS FLOAT) FROM t.public.items WHERE id = 1"
     ).unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(_)));
+    assert!(matches!(err, SqlError::Unsupported(_)),
+        "expected Unsupported, got {err:?}");
 }
 
 #[test]

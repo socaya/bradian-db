@@ -45,18 +45,23 @@ fn assert_database(root: &std::path::Path, balance: i64) {
     let db = DomainSqlEngine::open(root).unwrap();
     db.with_session(|session| {
         session.execute("BEGIN")?;
+        // ADR 0347 — DomainSqlSession SELECT reports the
+        // catalog-declared DataType for bare-column
+        // projections. Both columns are BIGINT.
         assert_eq!(
             session.execute("SELECT balance FROM banking.public.accounts WHERE id=10")?,
             SqlResultSet::Rows {
                 columns: vec!["balance".into()],
-                rows: vec![vec![Value::Int64(balance)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(balance)]],
+                column_types: vec![bradian_relational::DataType::Int64],
             },
         );
         assert_eq!(
             session.execute("SELECT amount FROM banking.public.movements WHERE id=4")?,
             SqlResultSet::Rows {
                 columns: vec!["amount".into()],
-                rows: vec![vec![Value::Int64(100)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(100)]],
+                column_types: vec![bradian_relational::DataType::Int64],
             },
         );
         session.execute("ROLLBACK")?;

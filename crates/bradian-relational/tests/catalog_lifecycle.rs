@@ -67,17 +67,22 @@ fn provision_catalog_tables_and_run_cross_table_sql_after_restart() {
     let sql = DomainSqlEngine::open(dir.path()).unwrap();
     sql.with_session(|session| {
         session.execute("BEGIN")?;
+        // ADR 0347 — DomainSqlSession SELECT now sources
+        // column_types from the catalog for bare-column
+        // projections. Both columns above are BIGINT.
         assert_eq!(
             session.execute("SELECT amount FROM billing.public.invoices WHERE id=1")?,
             SqlResultSet::Rows {
                 columns: vec!["amount".into()],
-                rows: vec![vec![Value::Int64(800)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(800)]],
+                column_types: vec![bradian_relational::DataType::Int64],
             });
         assert_eq!(
             session.execute("SELECT invoice_id FROM billing.public.payments WHERE id=9")?,
             SqlResultSet::Rows {
                 columns: vec!["invoice_id".into()],
-                rows: vec![vec![Value::Int64(1)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(1)]],
+                column_types: vec![bradian_relational::DataType::Int64],
             });
         session.execute("ROLLBACK")?;
         Ok(())
@@ -154,7 +159,8 @@ fn bootstrap_existing_g16_pins_without_rewriting_rows() {
         assert_eq!(session.execute("SELECT amount FROM billing.public.invoices WHERE id=7")?,
             SqlResultSet::Rows {
                 columns: vec!["amount".into()],
-                rows: vec![vec![Value::Int64(70)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(70)]],
+                column_types: vec![bradian_relational::DataType::Int64],
             });
         Ok(())
     }).unwrap();
