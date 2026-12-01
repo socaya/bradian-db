@@ -375,6 +375,20 @@ pub(crate) struct SessionState {
     /// read by `session_info` snapshots. `None` on a
     /// freshly-opened session that hasn't sent any SQL.
     pub(crate) last_statement_fp: parking_lot::Mutex<Option<String>>,
+    /// ADR 0370 — `true` from the moment the handler
+    /// enters an Execute arm to the moment it exits any
+    /// way (continue / fallthrough / return / panic).
+    /// Flipped back to `false` by `RunningGuard::Drop`
+    /// so admin tooling observing `in_execute == true`
+    /// knows the statement is genuinely in flight.
+    pub(crate) in_execute: std::sync::atomic::AtomicBool,
+    /// ADR 0370 — UNIX-epoch-ms timestamp of the most
+    /// recent Execute arrival. `0` sentinel = "no
+    /// Execute yet"; `session_info` maps that to
+    /// `Option::None`. AtomicI64 is lock-free; one
+    /// SeqCst store per Execute arrival, one load per
+    /// snapshot.
+    pub(crate) last_statement_at_ms: std::sync::atomic::AtomicI64,
 }
 
 /// ADR 0368 — snapshot of one session's state returned
@@ -397,6 +411,16 @@ pub struct SessionInfo {
     /// the most recent SQL statement this session
     /// received. `None` before the first Execute.
     pub last_statement_fp: Option<String>,
+    /// ADR 0370 — `true` while the handler is inside
+    /// an Execute arm; `false` when it's parked in the
+    /// read loop.
+    pub in_execute: bool,
+    /// ADR 0370 — UNIX-epoch-ms of the most recent
+    /// Execute arrival. `None` before any Execute.
+    /// Combined with `in_execute` and the current wall
+    /// clock, admin tooling can compute "how long this
+    /// statement has been running".
+    pub last_statement_at_ms: Option<i64>,
 }
 
 /// ADR 0359 — cancellation attribution. The `flag`
@@ -455,6 +479,23 @@ impl Drop for DeadlineGuard {
     fn drop(&mut self) {
         self.completed.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(h) = self.task.take() { h.abort(); }
+    }
+}
+
+/// ADR 0370 — flips `SessionState::in_execute` back to
+/// `false` at every Execute exit path (continue,
+/// fallthrough, early return, panic unwind). Separate
+/// from `DeadlineGuard` because the concerns are
+/// orthogonal — a session can be in Execute without a
+/// deadline, and DeadlineGuard is already touching
+/// `completed` + the tokio task handle.
+struct RunningGuard {
+    state: Arc<SessionState>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.state.in_execute.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -524,6 +565,11 @@ impl WireServer {
             cancelled:    s.cancel.is_cancelled(),
             cancel_cause: s.cancel.cause_str().to_string(),
             last_statement_fp: s.last_statement_fp.lock().clone(),
+            in_execute: s.in_execute.load(std::sync::atomic::Ordering::SeqCst),
+            last_statement_at_ms: match s.last_statement_at_ms.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                v => Some(v),
+            },
         })
     }
 
@@ -540,6 +586,11 @@ impl WireServer {
             cancelled:    s.cancel.is_cancelled(),
             cancel_cause: s.cancel.cause_str().to_string(),
             last_statement_fp: s.last_statement_fp.lock().clone(),
+            in_execute: s.in_execute.load(std::sync::atomic::Ordering::SeqCst),
+            last_statement_at_ms: match s.last_statement_at_ms.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                v => Some(v),
+            },
         }).collect();
         out.sort_unstable_by_key(|s| s.session);
         out
@@ -739,7 +790,9 @@ impl WireServer {
             cancel:       CancelHandle::new(),
             principal_id: who.clone(),
             opened_at_ms,
-            last_statement_fp: parking_lot::Mutex::new(None),
+            last_statement_fp:    parking_lot::Mutex::new(None),
+            in_execute:           std::sync::atomic::AtomicBool::new(false),
+            last_statement_at_ms: std::sync::atomic::AtomicI64::new(0),
         });
         self.cancellations.lock().insert(session, state.clone());
         let cancel_flag = state.cancel.flag.clone();
@@ -808,6 +861,17 @@ impl WireServer {
                     // on right now" without having to
                     // race the audit JSONL.
                     *state.last_statement_fp.lock() = fp.clone();
+                    // ADR 0370 — mark the session as
+                    // "in Execute" and stamp the start
+                    // wall-clock. `_running_guard`'s
+                    // Drop flips `in_execute` back to
+                    // false at every Execute exit route.
+                    state.in_execute.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64).unwrap_or(0);
+                    state.last_statement_at_ms.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+                    let _running_guard = RunningGuard { state: state.clone() };
                     // ADR 0354 — stamp the start of Execute
                     // processing so each Execute-path audit
                     // entry can report its wall-clock
@@ -2958,6 +3022,87 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0370: in_execute + last_statement_at_ms ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_info_tracks_in_execute_and_last_statement_at_ms() {
+        // ADR 0370 — a freshly-opened session reports
+        // in_execute=false and last_statement_at_ms=None.
+        // After an Execute, in_execute is back to false
+        // (the RunningGuard's Drop ran before the handler
+        // returned to the read loop) and last_statement_at_ms
+        // is bracketed between pre-/post-Execute wall-clock
+        // samples.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        // Spin until the session is registered.
+        loop {
+            if server.session_info(session).is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Fresh session: no Execute yet.
+        let info0 = server.session_info(session).unwrap();
+        assert!(!info0.in_execute, "fresh session must not be in Execute");
+        assert_eq!(info0.last_statement_at_ms, None);
+
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        let after_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+
+        let info1 = server.session_info(session).unwrap();
+        // The client's reply has already been read, which
+        // means the handler's Execute arm returned, which
+        // means `_running_guard` dropped and flipped the
+        // bit back. Observable as false.
+        assert!(!info1.in_execute, "handler is back in the read loop → not in Execute");
+        // The timestamp of the Execute start is between
+        // `before_ms` and `after_ms`.
+        let ts = info1.last_statement_at_ms.expect("Execute stamped a timestamp");
+        assert!(ts >= before_ms && ts <= after_ms,
+            "last_statement_at_ms {ts} must be between {before_ms} and {after_ms}");
+
+        // A second Execute moves the timestamp forward.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let _ = client.execute("SELECT value FROM t.public.items").await.unwrap();
+        let info2 = server.session_info(session).unwrap();
+        let ts2 = info2.last_statement_at_ms.unwrap();
+        assert!(ts2 >= ts, "second timestamp {ts2} must be >= first {ts}");
+
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn running_guard_drop_flips_in_execute_off() {
+        // ADR 0370 — unit: dropping the guard flips the
+        // bit back without needing a wire round-trip.
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+        let state = Arc::new(SessionState {
+            cancel: CancelHandle::new(),
+            principal_id: "test".into(),
+            opened_at_ms: 0,
+            last_statement_fp: parking_lot::Mutex::new(None),
+            in_execute: AtomicBool::new(false),
+            last_statement_at_ms: AtomicI64::new(0),
+        });
+        state.in_execute.store(true, Ordering::SeqCst);
+        {
+            let _guard = RunningGuard { state: state.clone() };
+            assert!(state.in_execute.load(Ordering::SeqCst),
+                "flag is still set while guard is alive");
+        }
+        assert!(!state.in_execute.load(Ordering::SeqCst),
+            "Drop must flip the flag back");
     }
 
     // ---------- ADR 0369: last_statement_fp ----------
