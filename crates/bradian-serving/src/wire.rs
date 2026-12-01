@@ -237,6 +237,69 @@ pub enum WireError {
 }
 pub type WireResult<T> = Result<T, WireError>;
 
+/// ADR 0366 — typed result of a single Execute. Collapses
+/// the three statement-reply variants of `WireMessage`
+/// (`RowSet`, `Command`, `ErrorMsg`) into a tight enum so
+/// callers stop having to pattern-match against the full
+/// 8-variant wire message and `panic!` on the unexpected
+/// cases. For non-Execute replies (`Cancel` ack handling,
+/// `Bye` handshake), use the raw `execute(...)` method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteResult {
+    Rows(ExecuteRows),
+    Affected(u64),
+    Error { code: u32, message: String },
+}
+
+/// Payload for `ExecuteResult::Rows`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecuteRows {
+    pub columns:      Vec<String>,
+    pub column_types: Vec<WireType>,
+    pub rows:         Vec<Vec<WireValue>>,
+}
+
+impl ExecuteResult {
+    /// Narrow the result to `ExecuteRows`, returning
+    /// `WireError::Unexpected` carrying the original
+    /// frame if the statement wasn't a SELECT-shape
+    /// reply. Useful for tests + typed cursors.
+    pub fn into_rows(self) -> WireResult<ExecuteRows> {
+        match self {
+            ExecuteResult::Rows(r) => Ok(r),
+            ExecuteResult::Affected(n) =>
+                Err(WireError::Unexpected(WireMessage::Command { affected: n })),
+            ExecuteResult::Error { code, message } =>
+                Err(WireError::Unexpected(WireMessage::ErrorMsg { code, message })),
+        }
+    }
+    /// Narrow to a DML / DDL affected-rows count.
+    pub fn into_affected(self) -> WireResult<u64> {
+        match self {
+            ExecuteResult::Affected(n) => Ok(n),
+            ExecuteResult::Rows(r) =>
+                Err(WireError::Unexpected(WireMessage::RowSet {
+                    columns: r.columns, column_types: r.column_types, rows: r.rows })),
+            ExecuteResult::Error { code, message } =>
+                Err(WireError::Unexpected(WireMessage::ErrorMsg { code, message })),
+        }
+    }
+}
+
+impl TryFrom<WireMessage> for ExecuteResult {
+    type Error = WireError;
+    fn try_from(m: WireMessage) -> WireResult<Self> {
+        match m {
+            WireMessage::RowSet { columns, column_types, rows } =>
+                Ok(ExecuteResult::Rows(ExecuteRows { columns, column_types, rows })),
+            WireMessage::Command  { affected } => Ok(ExecuteResult::Affected(affected)),
+            WireMessage::ErrorMsg { code, message } =>
+                Ok(ExecuteResult::Error { code, message }),
+            other => Err(WireError::Unexpected(other)),
+        }
+    }
+}
+
 /// Framed write: 4-byte big-endian length + JSON body.
 async fn write_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W, msg: &WireMessage,
@@ -1034,6 +1097,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WireClientT<S> {
         write_frame(&mut self.stream,
             &WireMessage::Execute { sql: sql.into(), deadline_ms: Some(deadline_ms) }).await?;
         read_frame(&mut self.stream).await
+    }
+
+    /// ADR 0366 — typed companion to `execute`. Returns
+    /// `ExecuteResult` directly so callers skip the
+    /// 8-variant `WireMessage` pattern-match and the
+    /// `panic!("expected RowSet")` boilerplate. Any reply
+    /// that's not `RowSet | Command | ErrorMsg` surfaces
+    /// as `WireError::Unexpected(frame)`.
+    pub async fn execute_typed(&mut self, sql: &str) -> WireResult<ExecuteResult> {
+        ExecuteResult::try_from(self.execute(sql).await?)
+    }
+
+    /// ADR 0366 — typed companion to `execute_with_deadline`.
+    pub async fn execute_typed_with_deadline(
+        &mut self, sql: &str, deadline_ms: u64,
+    ) -> WireResult<ExecuteResult> {
+        ExecuteResult::try_from(self.execute_with_deadline(sql, deadline_ms).await?)
     }
 
     pub async fn bye(mut self) -> WireResult<()> {
@@ -2673,6 +2753,107 @@ mod tests {
         assert!(server.active_sessions().is_empty());
         let _ = h1.await;
         let _ = h2.await;
+    }
+
+    // ---------- ADR 0366: typed ExecuteResult ----------
+
+    #[test]
+    fn execute_result_try_from_narrows_each_statement_reply() {
+        // ADR 0366 — the three Execute-shape WireMessages
+        // map cleanly; everything else errors as
+        // Unexpected(original_frame).
+        let rows_frame = WireMessage::RowSet {
+            columns: vec!["id".into()],
+            column_types: vec![WireType::Int64],
+            rows: vec![vec![WireValue::Int64 { value: 7 }]],
+        };
+        match ExecuteResult::try_from(rows_frame.clone()).unwrap() {
+            ExecuteResult::Rows(r) => {
+                assert_eq!(r.columns, vec!["id".to_string()]);
+                assert_eq!(r.column_types, vec![WireType::Int64]);
+                assert_eq!(r.rows.len(), 1);
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        assert_eq!(
+            ExecuteResult::try_from(WireMessage::Command { affected: 3 }).unwrap(),
+            ExecuteResult::Affected(3),
+        );
+        assert_eq!(
+            ExecuteResult::try_from(WireMessage::ErrorMsg { code: 1, message: "e".into() }).unwrap(),
+            ExecuteResult::Error { code: 1, message: "e".into() },
+        );
+        // Non-statement frame: Bye should surface as Unexpected
+        // carrying the original frame.
+        match ExecuteResult::try_from(WireMessage::Bye) {
+            Err(WireError::Unexpected(WireMessage::Bye)) => {}
+            other => panic!("expected Unexpected(Bye), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn execute_result_into_rows_narrows_or_surfaces_original_frame() {
+        // ADR 0366 — `into_rows` is the "I expect a SELECT
+        // shape; anything else is a test failure" helper.
+        // Both non-Rows branches re-emit the original frame
+        // inside WireError::Unexpected so the error message
+        // shows the user what they actually got.
+        assert_eq!(
+            ExecuteResult::Rows(ExecuteRows {
+                columns: vec![], column_types: vec![], rows: vec![],
+            }).into_rows().unwrap().rows.len(),
+            0,
+        );
+        match ExecuteResult::Affected(5).into_rows() {
+            Err(WireError::Unexpected(WireMessage::Command { affected: 5 })) => {}
+            other => panic!("expected Unexpected(Command(5)), got {other:?}"),
+        }
+        match (ExecuteResult::Error { code: 1, message: "boom".into() }).into_rows() {
+            Err(WireError::Unexpected(WireMessage::ErrorMsg { code: 1, .. })) => {}
+            other => panic!("expected Unexpected(ErrorMsg), got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_typed_returns_rows_directly() {
+        // ADR 0366 — end-to-end: client.execute_typed()
+        // skips the WireMessage pattern-match that every
+        // previous test had to do. The typed happy path
+        // reads as three lines.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let server_handle = tokio::spawn(async move { server.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let rows = client.execute_typed("SELECT id FROM t.public.items")
+            .await.unwrap()
+            .into_rows().unwrap();
+        assert_eq!(rows.columns, vec!["id".to_string()]);
+        assert_eq!(rows.column_types, vec![WireType::Int64]);
+        assert_eq!(rows.rows.len(), 2);
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_typed_with_deadline_narrows_affected_on_insert() {
+        // ADR 0366 — `into_affected()` is the DML-shape
+        // typed path. Here on an INSERT with a comfortable
+        // deadline.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let server_handle = tokio::spawn(async move { server.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let affected = client.execute_typed_with_deadline(
+            "INSERT INTO t.public.items(id, value) VALUES(3, 300)",
+            5_000,
+        ).await.unwrap().into_affected().unwrap();
+        assert_eq!(affected, 1);
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
     }
 
     // ---------- ADR 0365: DeadlineGuard teardown ----------
