@@ -2755,6 +2755,124 @@ mod tests {
         let _ = h2.await;
     }
 
+    // ---------- ADR 0367: full-matrix end-to-end ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_matrix_happy_path_populates_every_observability_field() {
+        // ADR 0367 — one SELECT executed with all four
+        // production observability knobs installed:
+        //   - memory_pressure (comfortable budget)
+        //   - audit log
+        //   - client deadline
+        //   - typed ExecuteResult path
+        //
+        // Each axis has unit tests of its own; this test
+        // pins the shape when they INTERACT. The audit
+        // entry for the Execute must carry EVERY applicable
+        // optional field (plan_fingerprint, detail,
+        // duration_ms, rows_returned, bytes_emitted,
+        // deadline_ms) and NONE of the inapplicable ones
+        // (affected_rows, cancel_cause).
+        use bradian_relational::memory_pressure::{
+            FixedBudget, MemoryPressureHarness,
+        };
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let harness = Arc::new(MemoryPressureHarness::new(FixedBudget::new(1 << 20)));
+        let server = WireServer::new(engine)
+            .with_memory_pressure(harness)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let rows = client.execute_typed_with_deadline(
+            "SELECT id, value FROM t.public.items",
+            5_000,
+        ).await.unwrap().into_rows().unwrap();
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.column_types, vec![WireType::Int64, WireType::Int64]);
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+
+        // Every applicable optional field is populated:
+        assert_eq!(exec["plan_fingerprint"].as_str().map(|s| s.len()), Some(64),
+            "plan_fingerprint must be a 64-char BLAKE3 hex");
+        assert!(exec["detail"].as_str().unwrap().contains("rows=2"),
+            "detail must mention row count");
+        assert!(exec["duration_ms"].as_u64().unwrap() < 5_000,
+            "duration_ms must be bounded by the deadline");
+        assert_eq!(exec["rows_returned"].as_u64(), Some(2));
+        assert!(exec["bytes_emitted"].as_u64().unwrap() > 0);
+        assert_eq!(exec["deadline_ms"].as_u64(), Some(5_000));
+
+        // Inapplicable optional fields are omitted:
+        assert!(exec.get("affected_rows").is_none(),
+            "SELECT must not carry affected_rows");
+        assert!(exec.get("cancel_cause").is_none(),
+            "a completed statement must not carry cancel_cause");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_matrix_pressure_deny_carries_the_same_audit_shape_minus_row_count() {
+        // ADR 0367 — same four axes, but the memory
+        // pressure budget is tight enough that the Execute
+        // path refuses. The audit entry must still carry
+        // duration_ms, plan_fingerprint, bytes_emitted, and
+        // the client's deadline_ms; it must NOT carry
+        // rows_returned (the statement didn't emit any).
+        use bradian_relational::memory_pressure::{
+            FixedBudget, MemoryPressureHarness,
+        };
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let harness = Arc::new(MemoryPressureHarness::new(FixedBudget::new(4)));
+        let server = WireServer::new(engine)
+            .with_memory_pressure(harness)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let reply = client.execute_typed_with_deadline(
+            "SELECT id, value FROM t.public.items",
+            5_000,
+        ).await.unwrap();
+        match reply {
+            ExecuteResult::Error { code: 4, .. } => {}
+            other => panic!("expected pressure refusal, got {other:?}"),
+        }
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let deny = entries.iter()
+            .find(|e| e["action"] == "pressure_deny")
+            .expect("pressure_deny entry present");
+        assert_eq!(deny["plan_fingerprint"].as_str().map(|s| s.len()), Some(64));
+        assert!(deny["duration_ms"].as_u64().is_some());
+        assert!(deny["bytes_emitted"].as_u64().unwrap() > 4,
+            "payload bytes must exceed the 4-byte budget");
+        assert_eq!(deny["deadline_ms"].as_u64(), Some(5_000));
+        assert!(deny.get("rows_returned").is_none(),
+            "a refused statement must not carry rows_returned");
+        assert!(deny.get("affected_rows").is_none());
+        assert!(deny.get("cancel_cause").is_none());
+    }
+
     // ---------- ADR 0366: typed ExecuteResult ----------
 
     #[test]
