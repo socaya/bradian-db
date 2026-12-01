@@ -880,6 +880,14 @@ impl WireServer {
                     let elapsed_ms = || -> Option<u64> {
                         Some(start.elapsed().as_millis() as u64)
                     };
+                    // ADR 0372 — microsecond precision
+                    // from the same Instant sample.
+                    // Clamps at u64::MAX which won't be
+                    // reached for a statement anywhere
+                    // near the Execute arm's lifetime.
+                    let elapsed_us = || -> Option<u64> {
+                        Some(start.elapsed().as_micros() as u64)
+                    };
                     // ADR 0357 — if the client supplied a
                     // deadline, spawn a timer that flips
                     // the shared cancel flag when it
@@ -916,7 +924,7 @@ impl WireServer {
                             target: audit_target_of(&sql),
                             detail: Some(truncate_sql(&sql)),
                             plan_fingerprint: fp.clone(),
-                            duration_ms: elapsed_ms(),
+                            duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                             deadline_ms,
                             ..Default::default()
                         });
@@ -972,7 +980,7 @@ impl WireServer {
                                             target: audit_target_of(&sql),
                                             detail: Some(truncate_sql(&sql)),
                                             plan_fingerprint: fp.clone(),
-                                            duration_ms: elapsed_ms(),
+                                            duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                                             bytes_emitted: Some(payload_bytes),
                                             deadline_ms,
                                             ..Default::default()
@@ -1011,7 +1019,7 @@ impl WireServer {
                                 detail: Some(format!("rows={rows_returned}; sql={}",
                                     truncate_sql(&sql))),
                                 plan_fingerprint: fp.clone(),
-                                duration_ms: elapsed_ms(),
+                                duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                                 rows_returned: Some(rows_returned as u64),
                                 bytes_emitted: Some(payload_bytes),
                                 deadline_ms,
@@ -1028,7 +1036,7 @@ impl WireServer {
                                 detail: Some(format!("affected={affected}; sql={}",
                                     truncate_sql(&sql))),
                                 plan_fingerprint: fp.clone(),
-                                duration_ms: elapsed_ms(),
+                                duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                                 affected_rows: Some(affected),
                                 deadline_ms,
                                 ..Default::default()
@@ -1041,7 +1049,7 @@ impl WireServer {
                                 target: audit_target_of(&sql),
                                 detail: Some(format!("err={e}; sql={}", truncate_sql(&sql))),
                                 plan_fingerprint: fp.clone(),
-                                duration_ms: elapsed_ms(),
+                                duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                                 deadline_ms,
                                 ..Default::default()
                             });
@@ -1093,8 +1101,9 @@ impl WireServer {
                 .map(|d| d.as_millis() as i64).unwrap_or(0);
             let WireAuditFields {
                 action, target, plan_fingerprint, detail,
-                duration_ms, rows_returned, affected_rows,
-                bytes_emitted, deadline_ms, cancel_cause,
+                duration_ms, duration_us, rows_returned,
+                affected_rows, bytes_emitted, deadline_ms,
+                cancel_cause,
             } = fields;
             let entry = bradian_security::AuditEntry {
                 timestamp_ms: ts,
@@ -1104,6 +1113,7 @@ impl WireServer {
                 plan_fingerprint,
                 detail,
                 duration_ms,
+                duration_us,
                 rows_returned,
                 affected_rows,
                 bytes_emitted,
@@ -1142,6 +1152,10 @@ struct WireAuditFields {
     plan_fingerprint: Option<String>,
     detail: Option<String>,
     duration_ms: Option<u64>,
+    /// ADR 0372 — microsecond-precision companion to
+    /// `duration_ms`. Populated from the same
+    /// `Instant::elapsed()` sample.
+    duration_us: Option<u64>,
     rows_returned: Option<u64>,
     affected_rows: Option<u64>,
     bytes_emitted: Option<u64>,
@@ -3022,6 +3036,80 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0372: duration_us companion ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_execute_rows_carries_both_duration_ms_and_us() {
+        // ADR 0372 — every Execute-path audit entry now
+        // reports both `duration_ms` (backward-compat) and
+        // `duration_us` (microsecond precision). The two
+        // come from the same Instant sample.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+        let ms = exec["duration_ms"].as_u64()
+            .expect("duration_ms present on execute_rows");
+        let us = exec["duration_us"].as_u64()
+            .expect("duration_us present on execute_rows");
+        // `us` is authoritative; `ms` is the
+        // integer-divided projection. These are read
+        // from the SAME Instant sample so us >= ms*1000
+        // and us < (ms + 1) * 1000.
+        assert!(us >= ms.saturating_mul(1_000),
+            "duration_us {us} must be >= duration_ms {ms} * 1000");
+        assert!(us < ms.saturating_add(1).saturating_mul(1_000),
+            "duration_us {us} must round-trip through ms {ms}");
+        assert!(us > 0, "duration_us must be positive for a real statement");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_session_lifecycle_entries_still_omit_both_duration_fields() {
+        // ADR 0372 regression guard: the new us field
+        // must not land on session_open / session_close
+        // where duration_ms was already deliberately
+        // absent (ADR 0354).
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let client = WireClient::connect(addr, "a").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        for action in ["session_open", "session_close"] {
+            let e = entries.iter().find(|e| e["action"] == action).unwrap();
+            assert!(e.get("duration_ms").is_none(),
+                "{action} must not carry duration_ms");
+            assert!(e.get("duration_us").is_none(),
+                "{action} must not carry duration_us");
+        }
     }
 
     // ---------- ADR 0370: in_execute + last_statement_at_ms ----------

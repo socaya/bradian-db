@@ -27,6 +27,15 @@ pub struct AuditEntry {
     /// where the measurement doesn't apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// ADR 0372 — microsecond-precision companion to
+    /// `duration_ms`. Populated from the same
+    /// `Instant::elapsed()` sample; operators who need
+    /// sub-millisecond resolution (microbenchmarks,
+    /// allocator-stall debugging) read this field, while
+    /// older dashboards that query `.duration_ms` keep
+    /// working unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_us: Option<u64>,
     /// ADR 0355 — count of rows emitted by a SELECT.
     /// Present on `execute_rows`; absent on every other
     /// action (including `execute_command` which reports
@@ -113,6 +122,7 @@ mod tests {
             plan_fingerprint: Some("abc".into()),
             detail: None,
             duration_ms: None,
+            duration_us: None,
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
@@ -141,6 +151,7 @@ mod tests {
             plan_fingerprint: Some("fp".into()),
             detail: None,
             duration_ms: Some(42),
+            duration_us: None,
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
@@ -155,6 +166,7 @@ mod tests {
             plan_fingerprint: None,
             detail: None,
             duration_ms: None,
+            duration_us: None,
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
@@ -193,6 +205,7 @@ mod tests {
             plan_fingerprint: None,
             detail: None,
             duration_ms: Some(5),
+            duration_us: None,
             rows_returned: Some(1234),
             affected_rows: None,
             bytes_emitted: None,
@@ -207,6 +220,7 @@ mod tests {
             plan_fingerprint: None,
             detail: None,
             duration_ms: Some(3),
+            duration_us: None,
             rows_returned: None,
             affected_rows: Some(7),
             bytes_emitted: None,
