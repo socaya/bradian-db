@@ -369,6 +369,12 @@ pub(crate) struct SessionState {
     pub(crate) cancel:        CancelHandle,
     pub(crate) principal_id:  String,
     pub(crate) opened_at_ms:  i64,
+    /// ADR 0369 — the ADR 0345 BLAKE3 fingerprint of the
+    /// most recent SQL statement this session received.
+    /// Written by the handler on every Execute arrival;
+    /// read by `session_info` snapshots. `None` on a
+    /// freshly-opened session that hasn't sent any SQL.
+    pub(crate) last_statement_fp: parking_lot::Mutex<Option<String>>,
 }
 
 /// ADR 0368 — snapshot of one session's state returned
@@ -387,6 +393,10 @@ pub struct SessionInfo {
     /// or when a writer flipped the flag without first
     /// recording a cause).
     pub cancel_cause:  String,
+    /// ADR 0369 — BLAKE3 fingerprint (64 hex chars) of
+    /// the most recent SQL statement this session
+    /// received. `None` before the first Execute.
+    pub last_statement_fp: Option<String>,
 }
 
 /// ADR 0359 — cancellation attribution. The `flag`
@@ -513,6 +523,7 @@ impl WireServer {
             opened_at_ms: s.opened_at_ms,
             cancelled:    s.cancel.is_cancelled(),
             cancel_cause: s.cancel.cause_str().to_string(),
+            last_statement_fp: s.last_statement_fp.lock().clone(),
         })
     }
 
@@ -528,6 +539,7 @@ impl WireServer {
             opened_at_ms: s.opened_at_ms,
             cancelled:    s.cancel.is_cancelled(),
             cancel_cause: s.cancel.cause_str().to_string(),
+            last_statement_fp: s.last_statement_fp.lock().clone(),
         }).collect();
         out.sort_unstable_by_key(|s| s.session);
         out
@@ -727,6 +739,7 @@ impl WireServer {
             cancel:       CancelHandle::new(),
             principal_id: who.clone(),
             opened_at_ms,
+            last_statement_fp: parking_lot::Mutex::new(None),
         });
         self.cancellations.lock().insert(session, state.clone());
         let cancel_flag = state.cancel.flag.clone();
@@ -788,6 +801,13 @@ impl WireServer {
             match req {
                 WireMessage::Execute { sql, deadline_ms } => {
                     let fp = Some(sql_fingerprint(&sql));
+                    // ADR 0369 — publish the fingerprint
+                    // to the session registry so
+                    // `session_info` / `all_session_info`
+                    // snapshots see "what this session is
+                    // on right now" without having to
+                    // race the audit JSONL.
+                    *state.last_statement_fp.lock() = fp.clone();
                     // ADR 0354 — stamp the start of Execute
                     // processing so each Execute-path audit
                     // entry can report its wall-clock
@@ -2937,6 +2957,56 @@ mod tests {
         let _ = client.execute("SELECT id FROM t.public.items").await;
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
+        server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0369: last_statement_fp ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_info_tracks_last_statement_fingerprint() {
+        // ADR 0369 — session_info().last_statement_fp is
+        // None before any Execute and becomes the ADR
+        // 0345 BLAKE3 hex (64 chars) of the most recent
+        // statement after each Execute arrives.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        // Spin until the session is registered.
+        loop {
+            if server.session_info(session).is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.session_info(session).unwrap().last_statement_fp, None,
+            "fresh session has no last statement");
+
+        // First Execute: the fingerprint should appear.
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        let info1 = server.session_info(session).unwrap();
+        let fp1 = info1.last_statement_fp.clone()
+            .expect("last_statement_fp set after first Execute");
+        assert_eq!(fp1.len(), 64, "ADR 0345 BLAKE3 hex is 64 chars");
+        assert!(fp1.chars().all(|c| c.is_ascii_hexdigit()),
+            "fingerprint must be lowercase hex");
+
+        // Second Execute with a different SQL → new fingerprint.
+        let _ = client.execute("SELECT value FROM t.public.items").await.unwrap();
+        let fp2 = server.session_info(session).unwrap().last_statement_fp.unwrap();
+        assert_ne!(fp1, fp2, "different statements must produce different fps");
+
+        // Re-run the first SQL → fingerprint goes back to fp1
+        // (ADR 0345 normalises whitespace + case for stability).
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        assert_eq!(
+            server.session_info(session).unwrap().last_statement_fp.unwrap(),
+            fp1,
+        );
+
+        client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
     }
 
