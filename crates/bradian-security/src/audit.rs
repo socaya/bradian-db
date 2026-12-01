@@ -8,6 +8,36 @@ use bradian_core::BradianResult;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+/// ADR 0373 — per-WireType breakdown of
+/// `bytes_emitted`. Each field is the cumulative byte
+/// cost of cells of that type in the Execute reply.
+/// Fields default to zero and are skipped by serde when
+/// zero, so a result set with only Int64 cells writes
+/// just `"bytes_by_type":{"int64":24}`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BytesByType {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub null:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bool:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int32:        u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int64:        u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decimal:      u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub string:       u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub timestamp_tz: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uuid:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub json:         u64,
+}
+
+fn is_zero(n: &u64) -> bool { *n == 0 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub timestamp_ms: i64,
@@ -55,6 +85,13 @@ pub struct AuditEntry {
     /// admit); absent on every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_emitted: Option<u64>,
+    /// ADR 0373 — per-WireType breakdown of
+    /// `bytes_emitted`. Present whenever `bytes_emitted`
+    /// is populated. Operators chasing a big result set
+    /// can see whether the cost sits in one giant Json
+    /// cell or a million small Int64s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_by_type: Option<BytesByType>,
     /// ADR 0358 — client-attached statement deadline
     /// (ADR 0357) echoed into audit so operators can
     /// spot near-miss timeouts by comparing
@@ -126,6 +163,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            bytes_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         })
@@ -155,6 +193,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            bytes_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -170,6 +209,7 @@ mod tests {
             rows_returned: None,
             affected_rows: None,
             bytes_emitted: None,
+            bytes_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -209,6 +249,7 @@ mod tests {
             rows_returned: Some(1234),
             affected_rows: None,
             bytes_emitted: None,
+            bytes_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -224,6 +265,7 @@ mod tests {
             rows_returned: None,
             affected_rows: Some(7),
             bytes_emitted: None,
+            bytes_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
