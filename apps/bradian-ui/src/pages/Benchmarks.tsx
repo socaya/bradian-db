@@ -1,6 +1,6 @@
 // Benchmarks — historical comparisons and regressions.
 
-import { EmptyState } from '@/components/States';
+import { EmptyState, StaticSnapshotBanner } from '@/components/States';
 import { Pill } from '@/components/Pill';
 
 interface BenchResult {
@@ -29,6 +29,8 @@ export function BenchmarksPage() {
           are relative to the previous commit's run on the same hardware.
         </p>
       </div>
+
+      <StaticSnapshotBanner asOf="2026-11-11" source="scripts/bench.sh" />
 
       {RECENT.length === 0 ? (
         <EmptyState

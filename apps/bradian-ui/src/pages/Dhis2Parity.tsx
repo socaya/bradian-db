@@ -1,6 +1,7 @@
 // DHIS2 Parity — version support and analytical result diffs.
 
 import { Pill } from '@/components/Pill';
+import { StaticSnapshotBanner } from '@/components/States';
 
 interface ParityRow {
   area: string;
@@ -41,6 +42,11 @@ export function Dhis2ParityPage() {
           <em> defer</em> row documents the remaining work.
         </p>
       </div>
+
+      <StaticSnapshotBanner
+        asOf="2026-11-15"
+        source="docs/dhis2-parity-matrix.md + crates/bradian-planner tests"
+      />
 
       <section className="tile-grid">
         <Tile label="Done" value={done} sub={`${totalTests} tests passing`} />

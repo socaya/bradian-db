@@ -113,6 +113,37 @@ export function StaleBanner({ ageMs }: { ageMs: number }) {
   );
 }
 
+// A screen that renders FIXED data captured at a point in
+// time (benchmark runs, compatibility matrices, etc.). The
+// banner tells the operator the age so they don't mistake
+// the numbers for live state. Linked to CLAUDE.md §2 and
+// paired with `ReadOnlyBanner` below.
+export function StaticSnapshotBanner({
+  asOf,
+  source,
+}: {
+  asOf: string;      // ISO date or short human text, e.g. "2026-11-11"
+  source?: string;   // optional free text, e.g. "scripts/bench.sh"
+}) {
+  return (
+    <div className="state-line warn">
+      <Pill tone="warn">static</Pill>
+      <div style={{ flex: 1 }}>
+        <div>
+          These numbers are a snapshot captured <strong>{asOf}</strong>.
+          They are not refreshed live and may lag the current
+          engine.
+        </div>
+        {source && (
+          <div className="mono" style={{ marginTop: 2, fontSize: 'var(--fs-12)' }}>
+            Source: {source}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // A screen that renders controls which are NOT wired to the
 // backend in the current pre-release. The user sees the
 // planned shape of the feature but any input is a no-op.
