@@ -350,12 +350,43 @@ pub struct WireServer {
     /// authenticated statement writes a
     /// `bradian_security::AuditEntry` record.
     audit: Option<Arc<bradian_security::AuditLog>>,
-    /// ADR 0346 + 0359 — cooperative cancellation
-    /// registry. Keyed by session id; each entry holds
-    /// both a bool flag (ADR 0346) and a cause tag
-    /// (ADR 0359: admin / client / deadline).
+    /// ADR 0346 + 0359 + 0368 — per-session registry.
+    /// Each entry carries the cancel handle (ADR 0359),
+    /// the authenticated principal id, and the UNIX-
+    /// epoch-ms timestamp of session open. Admin tooling
+    /// reads this via `session_info(id)` /
+    /// `all_session_info()` (ADR 0368).
     cancellations:
-        Arc<parking_lot::Mutex<std::collections::HashMap<u64, Arc<CancelHandle>>>>,
+        Arc<parking_lot::Mutex<std::collections::HashMap<u64, Arc<SessionState>>>>,
+}
+
+/// ADR 0368 — per-session state tracked by `WireServer`.
+/// Wraps the ADR 0359 `CancelHandle` plus the two
+/// metadata fields admin tooling needs to make useful
+/// decisions ("whose session is this; how long has it
+/// been open").
+pub(crate) struct SessionState {
+    pub(crate) cancel:        CancelHandle,
+    pub(crate) principal_id:  String,
+    pub(crate) opened_at_ms:  i64,
+}
+
+/// ADR 0368 — snapshot of one session's state returned
+/// by `WireServer::session_info` / `all_session_info`.
+/// Owns its data (no borrows out of the registry mutex)
+/// so callers can iterate across many sessions without
+/// holding the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub session:       u64,
+    pub principal_id:  String,
+    pub opened_at_ms:  i64,
+    pub cancelled:     bool,
+    /// One of `"admin"`, `"client"`, `"deadline"`, or
+    /// `"unknown"` (default when `cancelled` is false,
+    /// or when a writer flipped the flag without first
+    /// recording a cause).
+    pub cancel_cause:  String,
 }
 
 /// ADR 0359 — cancellation attribution. The `flag`
@@ -455,8 +486,8 @@ impl WireServer {
         &self, session: u64, cause: u8,
     ) -> bool {
         let g = self.cancellations.lock();
-        if let Some(handle) = g.get(&session) {
-            handle.cancel_with_cause(cause);
+        if let Some(state) = g.get(&session) {
+            state.cancel.cancel_with_cause(cause);
             true
         } else { false }
     }
@@ -467,7 +498,39 @@ impl WireServer {
     /// directly for lower overhead.
     pub fn is_session_cancelled(&self, session: u64) -> bool {
         let g = self.cancellations.lock();
-        g.get(&session).map(|h| h.is_cancelled()).unwrap_or(false)
+        g.get(&session).map(|s| s.cancel.is_cancelled()).unwrap_or(false)
+    }
+
+    /// ADR 0368 — return the full metadata snapshot for
+    /// one session. `None` if the session has already
+    /// closed. Copies out of the registry mutex so
+    /// callers never hold the lock across arbitrary work.
+    pub fn session_info(&self, session: u64) -> Option<SessionInfo> {
+        let g = self.cancellations.lock();
+        g.get(&session).map(|s| SessionInfo {
+            session,
+            principal_id: s.principal_id.clone(),
+            opened_at_ms: s.opened_at_ms,
+            cancelled:    s.cancel.is_cancelled(),
+            cancel_cause: s.cancel.cause_str().to_string(),
+        })
+    }
+
+    /// ADR 0368 — snapshot of every currently-registered
+    /// session, sorted by session id. Companion to
+    /// `active_sessions()` (which returns ids only); this
+    /// is the richer admin-visibility primitive.
+    pub fn all_session_info(&self) -> Vec<SessionInfo> {
+        let g = self.cancellations.lock();
+        let mut out: Vec<SessionInfo> = g.iter().map(|(session, s)| SessionInfo {
+            session:      *session,
+            principal_id: s.principal_id.clone(),
+            opened_at_ms: s.opened_at_ms,
+            cancelled:    s.cancel.is_cancelled(),
+            cancel_cause: s.cancel.cause_str().to_string(),
+        }).collect();
+        out.sort_unstable_by_key(|s| s.session);
+        out
     }
 
     /// ADR 0361 — enumerate currently-registered session
@@ -651,20 +714,26 @@ impl WireServer {
             ..Default::default()
         });
 
-        // ADR 0346 + 0359 — register this session's
-        // cancellation handle. The handle holds both
-        // the flag bit (shared with `ScanControl` per
-        // ADR 0351) and the cause tag written by
-        // whichever path triggers the cancel.
-        // `CancelGuard` removes the entry on drop so a
-        // closed session doesn't leak its slot.
-        let handle = Arc::new(CancelHandle::new());
-        self.cancellations.lock().insert(session, handle.clone());
-        let cancel_flag = handle.flag.clone();
-        let handle_for_cause = handle.clone();
+        // ADR 0346 + 0359 + 0368 — register this
+        // session's full state. The `SessionState` wraps
+        // the cancel handle (ADR 0359) and the admin-
+        // visible metadata (principal + open timestamp,
+        // ADR 0368). `CancelGuard` removes the entry on
+        // drop so a closed session doesn't leak its slot.
+        let opened_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64).unwrap_or(0);
+        let state = Arc::new(SessionState {
+            cancel:       CancelHandle::new(),
+            principal_id: who.clone(),
+            opened_at_ms,
+        });
+        self.cancellations.lock().insert(session, state.clone());
+        let cancel_flag = state.cancel.flag.clone();
+        let state_for_cause = state.clone();
         struct CancelGuard {
             map: Arc<parking_lot::Mutex<
-                std::collections::HashMap<u64, Arc<CancelHandle>>>>,
+                std::collections::HashMap<u64, Arc<SessionState>>>>,
             session: u64,
         }
         impl Drop for CancelGuard {
@@ -690,7 +759,7 @@ impl WireServer {
                 self.audit_record(&who, WireAuditFields {
                     action: "session_cancel",
                     target: format!("session={session}"),
-                    cancel_cause: Some(handle_for_cause.cause_str().to_string()),
+                    cancel_cause: Some(state_for_cause.cancel.cause_str().to_string()),
                     ..Default::default()
                 });
                 return Ok(());
@@ -737,12 +806,12 @@ impl WireServer {
                     let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let deadline_task = deadline_ms.map(|ms| {
                         let completed = completed.clone();
-                        let handle = handle.clone();
+                        let state = state.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                             if !completed.load(std::sync::atomic::Ordering::SeqCst) {
                                 // ADR 0359 — deadline cause = 3.
-                                handle.cancel_with_cause(3);
+                                state.cancel.cancel_with_cause(3);
                             }
                         })
                     });
@@ -919,7 +988,7 @@ impl WireServer {
                     // with "client" cause so a client-held
                     // control channel can cancel its peer.
                     if target == session {
-                        handle.cancel_with_cause(2 /* client */);
+                        state.cancel.cancel_with_cause(2 /* client */);
                     } else {
                         let _ = self.cancel_session_with_cause(target, 2 /* client */);
                     }
@@ -2753,6 +2822,122 @@ mod tests {
         assert!(server.active_sessions().is_empty());
         let _ = h1.await;
         let _ = h2.await;
+    }
+
+    // ---------- ADR 0368: per-session metadata ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_info_carries_principal_and_open_timestamp() {
+        // ADR 0368 — session_info() returns the session's
+        // principal + open-time + cancel state. Admin
+        // tooling that wants to run "cancel every session
+        // older than N minutes" uses this snapshot.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        // Spin until the handler has registered the session.
+        let info = loop {
+            if let Some(i) = server.session_info(session) { break i; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let after_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        assert_eq!(info.session, session);
+        // The plaintext handshake path sees "anonymous";
+        // it's the honest state until TLS/mTLS provides
+        // a real principal.
+        assert_eq!(info.principal_id, "anonymous");
+        assert!(info.opened_at_ms >= before_ms && info.opened_at_ms <= after_ms,
+            "opened_at_ms {} must be between {before_ms} and {after_ms}",
+            info.opened_at_ms);
+        assert!(!info.cancelled);
+        assert_eq!(info.cancel_cause, "unknown");
+        // Unknown session id returns None.
+        assert!(server.session_info(session + 999_999).is_none());
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn all_session_info_lists_every_session_sorted_by_id() {
+        // ADR 0368 — all_session_info() is the richer
+        // sibling of active_sessions(). Two live clients
+        // → two entries, ascending session id.
+        let (_dir, engine) = fresh_engine();
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s1 = server.clone();
+        let s2 = server.clone();
+        let h1 = tokio::spawn(async move { s1.serve_one(&listener1).await });
+        let h2 = tokio::spawn(async move { s2.serve_one(&listener2).await });
+        let client_a = WireClient::connect(addr1, "a").await.unwrap();
+        let client_b = WireClient::connect(addr2, "b").await.unwrap();
+        let session_a = client_a.session();
+        let session_b = client_b.session();
+        // Spin until both are registered.
+        loop {
+            if server.all_session_info().len() == 2 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let snap = server.all_session_info();
+        assert_eq!(snap.len(), 2);
+        let ids: Vec<u64> = snap.iter().map(|s| s.session).collect();
+        let mut expected = vec![session_a, session_b];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        // Ascending order invariant.
+        assert!(snap[0].session < snap[1].session);
+        // Every entry is a real session.
+        for info in &snap {
+            assert!(!info.cancelled);
+            assert_eq!(info.cancel_cause, "unknown");
+        }
+        client_a.bye().await.unwrap();
+        client_b.bye().await.unwrap();
+        let _ = h1.await;
+        let _ = h2.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_info_reports_cancelled_with_cause_after_admin_cancel() {
+        // ADR 0368 + 0359 — once the admin flips the
+        // cancel flag, subsequent session_info() reads
+        // observe cancelled=true and cancel_cause="admin"
+        // until the handler loop actually tears the
+        // registry entry down.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let session = client.session();
+        // Make sure the session is registered.
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        // Admin cancel. session_info should observe the
+        // flag immediately (before the handler even wakes
+        // up to drain).
+        assert!(server.cancel_session(session));
+        let info = server.session_info(session).expect("session still registered");
+        assert!(info.cancelled);
+        assert_eq!(info.cancel_cause, "admin");
+        // Nudge the handler's loop so the client sees the
+        // shutdown frames and the test runtime stops.
+        let _ = client.execute("SELECT id FROM t.public.items").await;
+        let _ = read_frame(&mut tokio::io::BufReader::new(
+            &mut client_stream_of(&mut client))).await;
+        server_handle.await.unwrap().unwrap();
     }
 
     // ---------- ADR 0367: full-matrix end-to-end ----------
