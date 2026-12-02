@@ -609,6 +609,71 @@ impl WireServer {
         }
     }
 
+    /// ADR 0375 — Prometheus text exposition for the
+    /// ADR 0374 counters plus two session-registry
+    /// gauges (sessions_active, sessions_in_execute).
+    /// Operators mount this behind their own HTTP
+    /// handler:
+    ///
+    /// ```rust,ignore
+    /// async fn metrics(State(s): State<Arc<WireServer>>) -> String {
+    ///     s.stats_prometheus()
+    /// }
+    /// ```
+    ///
+    /// The text follows the Prometheus exposition
+    /// format §4.1: `# HELP`, `# TYPE`, then one line
+    /// per sample. Counters are labeled with
+    /// `status="ok"` / `status="err"` where it reduces
+    /// cardinality to a single metric name.
+    pub fn stats_prometheus(&self) -> String {
+        let s = self.stats();
+        // Derive the two session gauges in one lock
+        // acquisition — snapshot then count.
+        let (active, in_execute) = {
+            let g = self.cancellations.lock();
+            let active = g.len() as u64;
+            let in_exec = g.values()
+                .filter(|st| st.in_execute.load(std::sync::atomic::Ordering::SeqCst))
+                .count() as u64;
+            (active, in_exec)
+        };
+        let mut out = String::with_capacity(1024);
+        use std::fmt::Write;
+        let _ = writeln!(out,
+            "# HELP bradian_executes_total completed Execute requests\n\
+             # TYPE bradian_executes_total counter\n\
+             bradian_executes_total{{status=\"ok\"}} {}\n\
+             bradian_executes_total{{status=\"err\"}} {}",
+            s.executes_ok, s.executes_err);
+        let _ = writeln!(out,
+            "# HELP bradian_execute_duration_us_total cumulative Execute duration in microseconds\n\
+             # TYPE bradian_execute_duration_us_total counter\n\
+             bradian_execute_duration_us_total {}",
+            s.duration_us_total);
+        let _ = writeln!(out,
+            "# HELP bradian_execute_bytes_emitted_total cumulative RowSet payload bytes\n\
+             # TYPE bradian_execute_bytes_emitted_total counter\n\
+             bradian_execute_bytes_emitted_total {}",
+            s.bytes_emitted_total);
+        let _ = writeln!(out,
+            "# HELP bradian_execute_rows_returned_total cumulative rows emitted by SELECTs\n\
+             # TYPE bradian_execute_rows_returned_total counter\n\
+             bradian_execute_rows_returned_total {}",
+            s.rows_returned_total);
+        let _ = writeln!(out,
+            "# HELP bradian_sessions_active currently-registered sessions\n\
+             # TYPE bradian_sessions_active gauge\n\
+             bradian_sessions_active {}",
+            active);
+        let _ = writeln!(out,
+            "# HELP bradian_sessions_in_execute sessions currently inside an Execute arm\n\
+             # TYPE bradian_sessions_in_execute gauge\n\
+             bradian_sessions_in_execute {}",
+            in_execute);
+        out
+    }
+
     /// ADR 0346 — flip the cancellation flag for a live
     /// session. The next iteration of the session's
     /// handler loop observes the flag and closes the
@@ -3166,6 +3231,85 @@ mod tests {
         let _ = client.execute("SELECT id FROM t.public.items").await;
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
+        server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0375: Prometheus exposition ----------
+
+    #[test]
+    fn stats_prometheus_on_a_fresh_server_emits_zeros_and_valid_format() {
+        // ADR 0375 — a server with no sessions and no
+        // Execute activity emits a valid Prometheus
+        // exposition where every counter is 0 and the
+        // two gauges are 0. We check both the metric
+        // names + the HELP / TYPE lines so a future
+        // refactor doesn't silently rename a metric.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let text = server.stats_prometheus();
+        // Required metrics.
+        for metric in [
+            "bradian_executes_total",
+            "bradian_execute_duration_us_total",
+            "bradian_execute_bytes_emitted_total",
+            "bradian_execute_rows_returned_total",
+            "bradian_sessions_active",
+            "bradian_sessions_in_execute",
+        ] {
+            assert!(text.contains(metric),
+                "metric {metric} missing from output:\n{text}");
+            assert!(text.contains(&format!("# HELP {metric}")),
+                "HELP line missing for {metric}");
+            assert!(text.contains(&format!("# TYPE {metric}")),
+                "TYPE line missing for {metric}");
+        }
+        // All counters at 0.
+        assert!(text.contains(r#"bradian_executes_total{status="ok"} 0"#),
+            "executes_total ok=0 not emitted:\n{text}");
+        assert!(text.contains(r#"bradian_executes_total{status="err"} 0"#));
+        assert!(text.contains("bradian_sessions_active 0"));
+        assert!(text.contains("bradian_sessions_in_execute 0"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prometheus_reflects_counters_and_live_sessions() {
+        // ADR 0375 — after one SELECT + one INSERT with
+        // a live client, the counters show 2 oks and
+        // the sessions gauge shows 1 active. We don't
+        // deterministically observe sessions_in_execute
+        // > 0 (same reason as ADR 0370) but the gauge
+        // must stay <= active.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(9, 900)"
+        ).await.unwrap();
+        // Spin until the session is observable.
+        loop {
+            if server.stats_prometheus().contains("bradian_sessions_active 1") { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let text = server.stats_prometheus();
+        assert!(text.contains(r#"bradian_executes_total{status="ok"} 2"#),
+            "expected 2 oks after SELECT + INSERT:\n{text}");
+        assert!(text.contains(r#"bradian_executes_total{status="err"} 0"#));
+        assert!(text.contains("bradian_sessions_active 1"));
+        // Rows total came from the SELECT only.
+        assert!(text.contains("bradian_execute_rows_returned_total 2"));
+        // Duration must be positive.
+        let dur_line = text.lines()
+            .find(|l| l.starts_with("bradian_execute_duration_us_total "))
+            .unwrap();
+        let dur: u64 = dur_line.split_whitespace().last().unwrap().parse().unwrap();
+        assert!(dur > 0);
+
+        client.bye().await.unwrap();
         server_handle.await.unwrap().unwrap();
     }
 
