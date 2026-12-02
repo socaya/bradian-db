@@ -1433,6 +1433,68 @@ pub(crate) fn func_arg_type(
     }
 }
 
+/// ADR 0377 — collect every `ColumnRef` name referenced
+/// anywhere in the tree of a `FuncExpr`. Used by the
+/// grouped SELECT evaluator to enforce the standard-SQL
+/// rule that a function projected in a grouped SELECT
+/// may only reference columns that appear in the
+/// GROUP BY key (otherwise the result is non-deterministic
+/// across the bucket and Postgres rejects the statement).
+pub(crate) fn func_column_refs(fe: &FuncExpr) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_fe(fe, &mut out);
+    out
+}
+
+fn collect_fa(a: &FuncArg, out: &mut Vec<String>) {
+    match a {
+        FuncArg::ColumnRef(name) => out.push(name.clone()),
+        FuncArg::Literal(_)      => {}
+        FuncArg::Nested(fe)      => collect_fe(fe, out),
+    }
+}
+
+fn collect_fe(fe: &FuncExpr, out: &mut Vec<String>) {
+    match fe {
+        FuncExpr::Upper(a) | FuncExpr::Lower(a)
+        | FuncExpr::Length(a) | FuncExpr::Abs(a)
+        | FuncExpr::Trim(a) => collect_fa(a, out),
+        FuncExpr::Coalesce(args) | FuncExpr::Concat(args) =>
+            args.iter().for_each(|a| collect_fa(a, out)),
+        FuncExpr::NullIf(a, b) => { collect_fa(a, out); collect_fa(b, out); }
+        FuncExpr::Substr { s, start, length } => {
+            collect_fa(s, out); collect_fa(start, out);
+            if let Some(l) = length { collect_fa(l, out); }
+        }
+        FuncExpr::Replace { s, from, to } => {
+            collect_fa(s, out); collect_fa(from, out); collect_fa(to, out);
+        }
+        FuncExpr::Case { arms, else_result } => {
+            for arm in arms {
+                match &arm.predicate {
+                    CasePredicate::Compare { column, .. }
+                    | CasePredicate::Between { column, .. }
+                    | CasePredicate::NotBetween { column, .. } =>
+                        collect_fa(column, out),
+                }
+                collect_fa(&arm.result, out);
+            }
+            if let Some(r) = else_result { collect_fa(r, out); }
+        }
+        FuncExpr::Cast { arg, .. } => collect_fa(arg, out),
+        FuncExpr::BinOp { lhs, rhs, .. } => {
+            collect_fa(lhs, out); collect_fa(rhs, out);
+        }
+        FuncExpr::TimestampAdd { ts, seconds } => {
+            collect_fa(ts, out); collect_fa(seconds, out);
+        }
+        FuncExpr::TimestampDiff { a, b } => {
+            collect_fa(a, out); collect_fa(b, out);
+        }
+        FuncExpr::Now => {}
+    }
+}
+
 /// ADR 0223 — ON CONFLICT (pk_cols) DO NOTHING | DO UPDATE SET …
 /// The conflict target is scoped to the primary-key column set for
 /// the MVP; UNIQUE-key targets are a future extension.
@@ -3066,8 +3128,30 @@ pub(crate) fn evaluate_grouped(
                 SelectItem::Agg(spec) => {
                     out.push(evaluate_aggregate(spec, table, bucket_rows)?);
                 }
-                SelectItem::Func(_) => return Err(SqlError::Unsupported(
-                    "scalar functions in grouped SELECT are a future extension".into())),
+                // ADR 0377 — scalar function in a grouped
+                // SELECT may reference ONLY columns that
+                // appear in the GROUP BY key (non-group
+                // columns would be non-deterministic across
+                // the bucket — Postgres rejects the
+                // statement for the same reason). When the
+                // constraint is satisfied, evaluate the
+                // function against the first row of the
+                // bucket; every group-key position carries
+                // the key value, and no other column is
+                // read.
+                SelectItem::Func(fe) => {
+                    for col in func_column_refs(fe) {
+                        if !group_keys.iter().any(|k| k == &col) {
+                            return Err(SqlError::Unsupported(format!(
+                                "scalar function in grouped SELECT references \
+                                 non-group column {col}; add it to the GROUP BY \
+                                 or wrap in an aggregate")));
+                        }
+                    }
+                    let evaluation_row = bucket_rows.first()
+                        .expect("non-empty bucket by construction");
+                    out.push(evaluate_func(fe, evaluation_row, table)?);
+                }
             }
         }
         output_rows.push(out);
@@ -3091,6 +3175,15 @@ pub(crate) fn evaluate_grouped(
                 }
                 SelectItem::Agg(spec) => {
                     match aggregate_result_type(spec, table) {
+                        Some(t) => types.push(t),
+                        None    => { complete = false; break; }
+                    }
+                }
+                // ADR 0377 — grouped Func projection types
+                // go through the same func_result_type that
+                // the bare-SELECT path uses.
+                SelectItem::Func(fe) => {
+                    match func_result_type(fe, table) {
                         Some(t) => types.push(t),
                         None    => { complete = false; break; }
                     }
