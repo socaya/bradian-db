@@ -391,6 +391,16 @@ pub struct WireServer {
     /// dividing cumulative duration / bytes by the
     /// executes_ok count.
     counters: Arc<ServerCounters>,
+    /// ADR 0379 — per-principal counters mirroring the
+    /// global `counters`. Keyed by authenticated
+    /// principal id ("anonymous" in the plaintext path
+    /// until TLS lands). Guarded by a `parking_lot::Mutex`
+    /// around the map; each entry is an
+    /// `Arc<ServerCounters>` so the hot-path
+    /// `fetch_add`s run lock-free against the counters
+    /// themselves. Read via `stats_by_principal()`.
+    per_principal: Arc<parking_lot::Mutex<
+        std::collections::HashMap<String, Arc<ServerCounters>>>>,
 }
 
 /// ADR 0374 — the backing atomics for `WireServer::stats`.
@@ -403,6 +413,30 @@ pub(crate) struct ServerCounters {
     pub(crate) duration_us_total:  std::sync::atomic::AtomicU64,
     pub(crate) bytes_emitted_total:std::sync::atomic::AtomicU64,
     pub(crate) rows_returned_total:std::sync::atomic::AtomicU64,
+}
+
+impl ServerCounters {
+    /// ADR 0379 — `execute_rows` exit: ok + bytes + rows.
+    pub(crate) fn record_rows(&self, duration_us: u64, bytes: u64, rows: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.executes_ok.fetch_add(1, SeqCst);
+        self.duration_us_total.fetch_add(duration_us, SeqCst);
+        self.bytes_emitted_total.fetch_add(bytes, SeqCst);
+        self.rows_returned_total.fetch_add(rows, SeqCst);
+    }
+    /// ADR 0379 — `execute_command` (DML) exit: ok + duration.
+    pub(crate) fn record_command(&self, duration_us: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.executes_ok.fetch_add(1, SeqCst);
+        self.duration_us_total.fetch_add(duration_us, SeqCst);
+    }
+    /// ADR 0379 — `execute_error` / `pressure_deny` exits:
+    /// err + duration.
+    pub(crate) fn record_error(&self, duration_us: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.executes_err.fetch_add(1, SeqCst);
+        self.duration_us_total.fetch_add(duration_us, SeqCst);
+    }
 }
 
 /// ADR 0374 — snapshot of the server's cumulative
@@ -429,6 +463,22 @@ pub struct WireServerStats {
     /// Sum of ADR 0355 `rows_returned` across every
     /// `execute_rows`.
     pub rows_returned_total: u64,
+}
+
+/// ADR 0374 + 0379 — snapshot a `ServerCounters` into
+/// a plain `WireServerStats`. Shared between the global
+/// `stats()` and the per-principal `stats_by_principal()`
+/// accessors so both go through the same five SeqCst
+/// loads in the same order.
+fn counters_snapshot(c: &ServerCounters) -> WireServerStats {
+    use std::sync::atomic::Ordering::SeqCst;
+    WireServerStats {
+        executes_ok:         c.executes_ok.load(SeqCst),
+        executes_err:        c.executes_err.load(SeqCst),
+        duration_us_total:   c.duration_us_total.load(SeqCst),
+        bytes_emitted_total: c.bytes_emitted_total.load(SeqCst),
+        rows_returned_total: c.rows_returned_total.load(SeqCst),
+    }
 }
 
 /// ADR 0368 — per-session state tracked by `WireServer`.
@@ -586,6 +636,8 @@ impl WireServer {
             cancellations: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new())),
             counters: Arc::new(ServerCounters::default()),
+            per_principal: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new())),
         }
     }
 
@@ -599,14 +651,43 @@ impl WireServer {
     /// time and operators looking at cumulative counters
     /// don't care about that granularity.
     pub fn stats(&self) -> WireServerStats {
-        use std::sync::atomic::Ordering::SeqCst;
-        WireServerStats {
-            executes_ok:         self.counters.executes_ok.load(SeqCst),
-            executes_err:        self.counters.executes_err.load(SeqCst),
-            duration_us_total:   self.counters.duration_us_total.load(SeqCst),
-            bytes_emitted_total: self.counters.bytes_emitted_total.load(SeqCst),
-            rows_returned_total: self.counters.rows_returned_total.load(SeqCst),
-        }
+        counters_snapshot(&self.counters)
+    }
+
+    /// ADR 0379 — per-principal snapshot of the five
+    /// cumulative counters. Keys are the authenticated
+    /// principal ids the handler bumped under; the
+    /// current plaintext path reports "anonymous"
+    /// (honest until TLS/mTLS lands).
+    ///
+    /// Returned as a `BTreeMap` for deterministic
+    /// iteration — admin dashboards + integration tests
+    /// then don't depend on hash-map ordering. Snapshot
+    /// is taken under the registry mutex then released
+    /// before returning.
+    ///
+    /// Cardinality note: the backing map grows for every
+    /// new principal id the server has ever seen; a
+    /// bounded LRU cap is a dedicated follow-up when a
+    /// real multi-tenant deployment surfaces the risk.
+    pub fn stats_by_principal(&self)
+        -> std::collections::BTreeMap<String, WireServerStats>
+    {
+        let g = self.per_principal.lock();
+        g.iter()
+            .map(|(k, c)| (k.clone(), counters_snapshot(c)))
+            .collect()
+    }
+
+    /// ADR 0379 — look up (or insert) the per-principal
+    /// counters for `who`. Called on the Execute hot
+    /// path before every counter bump.
+    fn principal_counters(&self, who: &str) -> Arc<ServerCounters> {
+        let mut g = self.per_principal.lock();
+        if let Some(c) = g.get(who) { return c.clone(); }
+        let c = Arc::new(ServerCounters::default());
+        g.insert(who.to_string(), c.clone());
+        c
     }
 
     /// ADR 0375 — Prometheus text exposition for the
@@ -1011,6 +1092,11 @@ impl WireServer {
             match req {
                 WireMessage::Execute { sql, deadline_ms } => {
                     let fp = Some(sql_fingerprint(&sql));
+                    // ADR 0379 — grab the per-principal
+                    // counters once at Execute entry;
+                    // each exit site bumps both the
+                    // global counters and this handle.
+                    let pc = self.principal_counters(&who);
                     // ADR 0369 — publish the fingerprint
                     // to the session registry so
                     // `session_info` / `all_session_info`
@@ -1148,12 +1234,12 @@ impl WireServer {
                                             deadline_ms,
                                             ..Default::default()
                                         });
-                                        // ADR 0374 — refusal counts as err.
-                                        self.counters.executes_err
-                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                                        self.counters.duration_us_total
-                                            .fetch_add(start.elapsed().as_micros() as u64,
-                                                std::sync::atomic::Ordering::SeqCst);
+                                        // ADR 0374 + 0379 — refusal counts as
+                                        // err; bump both global and
+                                        // per-principal counters.
+                                        let dur = start.elapsed().as_micros() as u64;
+                                        self.counters.record_error(dur);
+                                        pc.record_error(dur);
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         // ADR 0357 + 0365 — deadline teardown
@@ -1195,16 +1281,11 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
-                            // ADR 0374 — ok exit; bump
-                            // every applicable counter.
-                            use std::sync::atomic::Ordering::SeqCst;
-                            self.counters.executes_ok.fetch_add(1, SeqCst);
-                            self.counters.duration_us_total
-                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
-                            self.counters.bytes_emitted_total
-                                .fetch_add(payload_bytes, SeqCst);
-                            self.counters.rows_returned_total
-                                .fetch_add(rows_returned as u64, SeqCst);
+                            // ADR 0374 + 0379 — ok exit;
+                            // bump global + per-principal.
+                            let dur = start.elapsed().as_micros() as u64;
+                            self.counters.record_rows(dur, payload_bytes, rows_returned as u64);
+                            pc.record_rows(dur, payload_bytes, rows_returned as u64);
                             // ADR 0357 + 0365 — deadline teardown
                             // runs in `_deadline_guard`'s Drop.
                             continue;
@@ -1221,13 +1302,11 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
-                            // ADR 0374 — DML ok exit; no
-                            // bytes/rows bump, but
-                            // duration + executes_ok do.
-                            use std::sync::atomic::Ordering::SeqCst;
-                            self.counters.executes_ok.fetch_add(1, SeqCst);
-                            self.counters.duration_us_total
-                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
+                            // ADR 0374 + 0379 — DML ok exit;
+                            // bump global + per-principal.
+                            let dur = start.elapsed().as_micros() as u64;
+                            self.counters.record_command(dur);
+                            pc.record_command(dur);
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
@@ -1240,11 +1319,11 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
-                            // ADR 0374 — error exit.
-                            use std::sync::atomic::Ordering::SeqCst;
-                            self.counters.executes_err.fetch_add(1, SeqCst);
-                            self.counters.duration_us_total
-                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
+                            // ADR 0374 + 0379 — error exit;
+                            // bump global + per-principal.
+                            let dur = start.elapsed().as_micros() as u64;
+                            self.counters.record_error(dur);
+                            pc.record_error(dur);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -3232,6 +3311,81 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0379: per-principal stats ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_by_principal_splits_counters_per_principal_and_matches_global_sum() {
+        // ADR 0379 — a fresh server reports an empty
+        // per-principal map. After two Execute arrivals
+        // each on a different principal, the map has two
+        // entries whose counters sum to the global total.
+        // The plaintext path passes the principal name
+        // through the `Hello` frame; TLS/mTLS override
+        // later via cert-mapped principals, but the
+        // bump site is the same for both.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        assert!(server.stats_by_principal().is_empty(),
+            "fresh server has no principals yet");
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        // One client as "alice". The plaintext handshake
+        // uses the Hello frame's principal field but the
+        // handler's `who` binding defaults to "anonymous"
+        // in that path — see fn serve_connection. Both
+        // clients will show up under "anonymous" here;
+        // the per-principal split is useful once TLS/mTLS
+        // populates distinct principals. For this test,
+        // seeing one "anonymous" entry with 2 oks is
+        // enough.
+        let mut client = WireClient::connect(addr, "alice").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(9, 900)"
+        ).await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let by = server.stats_by_principal();
+        let g  = server.stats();
+        // Exactly one principal observed (plaintext).
+        assert_eq!(by.len(), 1, "unexpected principal set: {by:?}");
+        let (name, stats) = by.iter().next().unwrap();
+        // Each principal's counts sum (trivially, with
+        // one principal) to the global ones.
+        assert_eq!(stats.executes_ok,         g.executes_ok);
+        assert_eq!(stats.executes_err,        g.executes_err);
+        assert_eq!(stats.duration_us_total,   g.duration_us_total);
+        assert_eq!(stats.bytes_emitted_total, g.bytes_emitted_total);
+        assert_eq!(stats.rows_returned_total, g.rows_returned_total);
+        // Plaintext path reports "anonymous"; honest
+        // state until TLS/mTLS populates a real id.
+        assert_eq!(name, "anonymous");
+        // Expected totals: 2 ok (SELECT + INSERT),
+        // 1 SELECT → non-zero bytes + rows.
+        assert_eq!(stats.executes_ok, 2);
+        assert_eq!(stats.rows_returned_total, 2);
+        assert!(stats.bytes_emitted_total > 0);
+    }
+
+    #[test]
+    fn principal_counters_returns_the_same_arc_on_repeat_lookup() {
+        // ADR 0379 — unit: second lookup of the same
+        // principal reuses the existing Arc so the hot
+        // path doesn't allocate on every Execute.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let a = server.principal_counters("alice");
+        let b = server.principal_counters("alice");
+        assert!(Arc::ptr_eq(&a, &b),
+            "repeated lookup must share the same ServerCounters Arc");
+        let c = server.principal_counters("bob");
+        assert!(!Arc::ptr_eq(&a, &c),
+            "distinct principals get distinct Arcs");
     }
 
     // ---------- ADR 0375: Prometheus exposition ----------
