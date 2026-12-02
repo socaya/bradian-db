@@ -1108,24 +1108,74 @@ impl<'a> HistorySqlSession<'a> {
                         }
                         let rows = window.apply(rows, &table)?;
                         control.check()?;
-                        let base = crate::typed_table::project_rows_with_control(rows, &positions, &control)?;
-                        // ADR 0188 — apply JSON path per cell.
-                        let rows: Vec<Vec<_>> = base.into_iter().map(|row|
-                            row.into_iter().zip(&plain_projections).map(|(value, pj)|
-                                crate::sql::apply_projection(pj, value)
-                            ).collect::<SqlResult<Vec<_>>>()
-                        ).collect::<SqlResult<Vec<Vec<_>>>>()?;
+                        // ADR 0376 — scalar-function projection
+                        // path. When any item is a function,
+                        // keep the full row so the function
+                        // can reference columns outside the
+                        // projection list. Otherwise use the
+                        // fast `project_rows_with_control`
+                        // bare-column path.
+                        let any_func = select_items.iter().any(|it| it.is_func());
+                        let rows: Vec<Vec<_>> = if any_func {
+                            rows.into_iter().map(|row: Vec<_>|
+                                select_items.iter().map(|item| match item {
+                                    crate::sql::SelectItem::Column(pj) => {
+                                        let pos = crate::sql::locate(&table, pj.source_column())?;
+                                        crate::sql::apply_projection(pj, row[pos].clone())
+                                    }
+                                    crate::sql::SelectItem::Func(fe) =>
+                                        crate::sql::evaluate_func(fe, &row, &table),
+                                    crate::sql::SelectItem::Agg(_) =>
+                                        unreachable!("scalar aggregate branch handled above"),
+                                }).collect::<SqlResult<Vec<_>>>()
+                            ).collect::<SqlResult<Vec<Vec<_>>>>()?
+                        } else {
+                            let base = crate::typed_table::project_rows_with_control(rows, &positions, &control)?;
+                            // ADR 0188 — apply JSON path per cell.
+                            base.into_iter().map(|row|
+                                row.into_iter().zip(&plain_projections).map(|(value, pj)|
+                                    crate::sql::apply_projection(pj, value)
+                                ).collect::<SqlResult<Vec<_>>>()
+                            ).collect::<SqlResult<Vec<Vec<_>>>>()?
+                        };
                         // ADR 0219 — dedup + sort output.
                         let rows = if distinct {
                             let mut out = crate::sql::dedup_rows(rows);
                             crate::sql::sort_distinct_output(&mut out);
                             out
                         } else { rows };
-                        let columns: Vec<String> = plain_projections.iter().map(|pj| pj.label()).collect();
-                        // ADR 0347 — source column_types from
-                        // the catalog when every projection
-                        // is a bare column.
-                        let column_types: Vec<crate::model::DataType> = {
+                        let columns: Vec<String> = if any_func {
+                            select_items.iter().map(|it| it.label()).collect()
+                        } else {
+                            plain_projections.iter().map(|pj| pj.label()).collect()
+                        };
+                        // ADR 0347 + 0350 + 0376 — source
+                        // column_types from the catalog
+                        // (bare columns) + `func_result_type`
+                        // (scalar functions).
+                        let column_types: Vec<crate::model::DataType> = if any_func {
+                            let mut types = Vec::with_capacity(select_items.len());
+                            let mut complete = true;
+                            for item in &select_items {
+                                match item {
+                                    crate::sql::SelectItem::Column(crate::sql::Projection::Column(name)) => {
+                                        if name.contains('.') { complete = false; break; }
+                                        match crate::sql::locate(&table, name) {
+                                            Ok(idx) => types.push(table.columns[idx].data_type.clone()),
+                                            Err(_)  => { complete = false; break; }
+                                        }
+                                    }
+                                    crate::sql::SelectItem::Func(fe) => {
+                                        match crate::sql::func_result_type(fe, &table) {
+                                            Some(t) => types.push(t),
+                                            None    => { complete = false; break; }
+                                        }
+                                    }
+                                    _ => { complete = false; break; }
+                                }
+                            }
+                            if complete { types } else { Vec::new() }
+                        } else {
                             let mut types = Vec::with_capacity(plain_projections.len());
                             let mut complete = true;
                             for pj in &plain_projections {
