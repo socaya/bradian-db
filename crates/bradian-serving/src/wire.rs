@@ -385,6 +385,50 @@ pub struct WireServer {
     /// `all_session_info()` (ADR 0368).
     cancellations:
         Arc<parking_lot::Mutex<std::collections::HashMap<u64, Arc<SessionState>>>>,
+    /// ADR 0374 — cumulative server counters. Read via
+    /// `stats()`; incremented on every Execute exit.
+    /// Lock-free AtomicU64; operators compute means by
+    /// dividing cumulative duration / bytes by the
+    /// executes_ok count.
+    counters: Arc<ServerCounters>,
+}
+
+/// ADR 0374 — the backing atomics for `WireServer::stats`.
+/// Kept crate-private so the exposed shape is the plain
+/// `WireServerStats` struct below (owned u64 values).
+#[derive(Debug, Default)]
+pub(crate) struct ServerCounters {
+    pub(crate) executes_ok:        std::sync::atomic::AtomicU64,
+    pub(crate) executes_err:       std::sync::atomic::AtomicU64,
+    pub(crate) duration_us_total:  std::sync::atomic::AtomicU64,
+    pub(crate) bytes_emitted_total:std::sync::atomic::AtomicU64,
+    pub(crate) rows_returned_total:std::sync::atomic::AtomicU64,
+}
+
+/// ADR 0374 — snapshot of the server's cumulative
+/// Execute counters. Lock-free load; operators compute
+/// means (`duration_us_total / executes_ok`) and error
+/// rates (`executes_err / (executes_ok + executes_err)`)
+/// from the returned values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WireServerStats {
+    /// Count of `execute_rows` + `execute_command` exits.
+    pub executes_ok:         u64,
+    /// Count of `execute_error` + `pressure_deny` exits.
+    /// `authz_deny` is a pre-execution refusal and does
+    /// NOT count toward executes_err.
+    pub executes_err:        u64,
+    /// Sum of ADR 0372 `duration_us` across every
+    /// Execute exit (ok or error). Divide by
+    /// `executes_ok + executes_err` for mean duration.
+    pub duration_us_total:   u64,
+    /// Sum of ADR 0356 `bytes_emitted` across every
+    /// `execute_rows`. Divide by `executes_ok` for mean
+    /// (noting that execute_command contributes 0).
+    pub bytes_emitted_total: u64,
+    /// Sum of ADR 0355 `rows_returned` across every
+    /// `execute_rows`.
+    pub rows_returned_total: u64,
 }
 
 /// ADR 0368 — per-session state tracked by `WireServer`.
@@ -541,6 +585,27 @@ impl WireServer {
             audit: None,
             cancellations: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new())),
+            counters: Arc::new(ServerCounters::default()),
+        }
+    }
+
+    /// ADR 0374 — snapshot of the server's cumulative
+    /// Execute counters. Lock-free; all five values are
+    /// read with SeqCst loads so a reader sees a
+    /// consistent per-counter value. Across counters
+    /// the snapshot is not atomic (e.g. duration might
+    /// have advanced before executes_ok caught up), but
+    /// the skew is bounded by one Execute's worth of
+    /// time and operators looking at cumulative counters
+    /// don't care about that granularity.
+    pub fn stats(&self) -> WireServerStats {
+        use std::sync::atomic::Ordering::SeqCst;
+        WireServerStats {
+            executes_ok:         self.counters.executes_ok.load(SeqCst),
+            executes_err:        self.counters.executes_err.load(SeqCst),
+            duration_us_total:   self.counters.duration_us_total.load(SeqCst),
+            bytes_emitted_total: self.counters.bytes_emitted_total.load(SeqCst),
+            rows_returned_total: self.counters.rows_returned_total.load(SeqCst),
         }
     }
 
@@ -1018,6 +1083,12 @@ impl WireServer {
                                             deadline_ms,
                                             ..Default::default()
                                         });
+                                        // ADR 0374 — refusal counts as err.
+                                        self.counters.executes_err
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        self.counters.duration_us_total
+                                            .fetch_add(start.elapsed().as_micros() as u64,
+                                                std::sync::atomic::Ordering::SeqCst);
                                         write_frame(&mut stream, &WireMessage::ErrorMsg {
                                             code: 4, message: msg }).await?;
                                         // ADR 0357 + 0365 — deadline teardown
@@ -1059,6 +1130,16 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
+                            // ADR 0374 — ok exit; bump
+                            // every applicable counter.
+                            use std::sync::atomic::Ordering::SeqCst;
+                            self.counters.executes_ok.fetch_add(1, SeqCst);
+                            self.counters.duration_us_total
+                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
+                            self.counters.bytes_emitted_total
+                                .fetch_add(payload_bytes, SeqCst);
+                            self.counters.rows_returned_total
+                                .fetch_add(rows_returned as u64, SeqCst);
                             // ADR 0357 + 0365 — deadline teardown
                             // runs in `_deadline_guard`'s Drop.
                             continue;
@@ -1075,6 +1156,13 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
+                            // ADR 0374 — DML ok exit; no
+                            // bytes/rows bump, but
+                            // duration + executes_ok do.
+                            use std::sync::atomic::Ordering::SeqCst;
+                            self.counters.executes_ok.fetch_add(1, SeqCst);
+                            self.counters.duration_us_total
+                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
                             WireMessage::Command { affected }
                         }
                         Err(e) => {
@@ -1087,6 +1175,11 @@ impl WireServer {
                                 deadline_ms,
                                 ..Default::default()
                             });
+                            // ADR 0374 — error exit.
+                            use std::sync::atomic::Ordering::SeqCst;
+                            self.counters.executes_err.fetch_add(1, SeqCst);
+                            self.counters.duration_us_total
+                                .fetch_add(start.elapsed().as_micros() as u64, SeqCst);
                             WireMessage::ErrorMsg { code: 1, message: format!("{e}") }
                         }
                     }};
@@ -3074,6 +3167,98 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0374: WireServer::stats() counters ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_accumulates_executes_bytes_rows_duration() {
+        // ADR 0374 — a fresh server reports all zeros.
+        // After one SELECT (2 rows BIGINT) + one INSERT
+        // (1 row): executes_ok == 2, bytes_emitted_total
+        // > 0 (from the SELECT only — INSERT doesn't add
+        // payload bytes), rows_returned_total == 2
+        // (SELECT only), duration_us_total > 0.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        assert_eq!(server.stats(), WireServerStats::default(),
+            "fresh server reports zeros across the board");
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(3, 300)"
+        ).await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let stats = server.stats();
+        assert_eq!(stats.executes_ok, 2);
+        assert_eq!(stats.executes_err, 0);
+        assert!(stats.duration_us_total > 0,
+            "duration_us_total must be positive after two statements");
+        // SELECT contributed bytes_emitted; INSERT is DML
+        // with Command reply shape (no bytes).
+        assert!(stats.bytes_emitted_total > 0,
+            "SELECT must have contributed to bytes_emitted_total");
+        // 2-row SELECT.
+        assert_eq!(stats.rows_returned_total, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_counts_execute_error_as_err() {
+        // ADR 0374 — a SELECT against a nonexistent
+        // table returns SqlError → execute_error path.
+        // executes_err must bump; duration must
+        // accumulate; bytes/rows must stay at zero.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let reply = client.execute("SELECT id FROM t.public.nonexistent").await.unwrap();
+        assert!(matches!(reply, WireMessage::ErrorMsg { code: 1, .. }),
+            "expected ErrorMsg(1) for unknown table; got {reply:?}");
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let stats = server.stats();
+        assert_eq!(stats.executes_ok, 0);
+        assert_eq!(stats.executes_err, 1);
+        assert!(stats.duration_us_total > 0);
+        assert_eq!(stats.bytes_emitted_total, 0);
+        assert_eq!(stats.rows_returned_total, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_counts_pressure_deny_as_err() {
+        // ADR 0374 — the memory-pressure refusal path
+        // counts as executes_err (ADR 0356 payload was
+        // measured; the refusal replaced the frame).
+        use bradian_relational::memory_pressure::{
+            FixedBudget, MemoryPressureHarness,
+        };
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let harness = Arc::new(MemoryPressureHarness::new(FixedBudget::new(4)));
+        let server = WireServer::new(engine).with_memory_pressure(harness);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let reply = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        assert!(matches!(reply, WireMessage::ErrorMsg { code: 4, .. }));
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let stats = server.stats();
+        assert_eq!(stats.executes_err, 1);
+        assert_eq!(stats.executes_ok, 0);
     }
 
     // ---------- ADR 0373: bytes_by_type breakdown ----------
