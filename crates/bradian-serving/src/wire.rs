@@ -399,8 +399,56 @@ pub struct WireServer {
     /// `Arc<ServerCounters>` so the hot-path
     /// `fetch_add`s run lock-free against the counters
     /// themselves. Read via `stats_by_principal()`.
-    per_principal: Arc<parking_lot::Mutex<
-        std::collections::HashMap<String, Arc<ServerCounters>>>>,
+    per_principal: Arc<parking_lot::Mutex<PrincipalRegistry>>,
+}
+
+/// ADR 0380 — bounded registry of per-principal
+/// counters. The ADR 0379 raw HashMap had no cap, so a
+/// server in a rotating-token deployment would
+/// accumulate entries forever. This wrapper maintains
+/// FIFO insertion order and evicts the oldest-inserted
+/// principal once the map reaches `cap`.
+///
+/// FIFO (not true LRU) because:
+/// - Hot-path cost is bounded to lookup + maybe-insert;
+///   no per-access bookkeeping.
+/// - Operator value of "recently seen" vs "first seen"
+///   is roughly equivalent for admin dashboards that
+///   query `stats_by_principal()` on a short cadence.
+/// - Zero new dependencies — a `VecDeque<String>`
+///   siblings to the `HashMap` covers it.
+///
+/// The cap defaults to 1024; a `with_max_tracked_principals`
+/// builder on `WireServer` sets a different value.
+pub(crate) struct PrincipalRegistry {
+    pub(crate) inner: std::collections::HashMap<String, Arc<ServerCounters>>,
+    order: std::collections::VecDeque<String>,
+    cap: usize,
+}
+
+impl PrincipalRegistry {
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            inner: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            // Zero would make the map perpetually empty
+            // and the hot path thrash; clamp to at least 1.
+            cap: cap.max(1),
+        }
+    }
+    pub(crate) fn cap(&self) -> usize { self.cap }
+    pub(crate) fn get_or_insert(&mut self, who: &str) -> Arc<ServerCounters> {
+        if let Some(c) = self.inner.get(who) { return c.clone(); }
+        if self.inner.len() >= self.cap {
+            if let Some(evict) = self.order.pop_front() {
+                self.inner.remove(&evict);
+            }
+        }
+        let c = Arc::new(ServerCounters::default());
+        self.inner.insert(who.to_string(), c.clone());
+        self.order.push_back(who.to_string());
+        c
+    }
 }
 
 /// ADR 0374 — the backing atomics for `WireServer::stats`.
@@ -637,8 +685,27 @@ impl WireServer {
                 std::collections::HashMap::new())),
             counters: Arc::new(ServerCounters::default()),
             per_principal: Arc::new(parking_lot::Mutex::new(
-                std::collections::HashMap::new())),
+                PrincipalRegistry::with_cap(1024))),
         }
+    }
+
+    /// ADR 0380 — set the maximum number of principal
+    /// identities tracked by `stats_by_principal()`.
+    /// When exceeded the oldest-inserted principal's
+    /// counters are evicted. Defaults to 1024.
+    ///
+    /// Zero is clamped to one — a zero cap would make
+    /// the hot path thrash (every Execute would insert
+    /// then evict the same entry).
+    pub fn with_max_tracked_principals(self, cap: usize) -> Self {
+        *self.per_principal.lock() = PrincipalRegistry::with_cap(cap);
+        self
+    }
+
+    /// ADR 0380 — introspect the cap (useful for tests
+    /// and admin tooling).
+    pub fn max_tracked_principals(&self) -> usize {
+        self.per_principal.lock().cap()
     }
 
     /// ADR 0374 — snapshot of the server's cumulative
@@ -674,7 +741,7 @@ impl WireServer {
         -> std::collections::BTreeMap<String, WireServerStats>
     {
         let g = self.per_principal.lock();
-        g.iter()
+        g.inner.iter()
             .map(|(k, c)| (k.clone(), counters_snapshot(c)))
             .collect()
     }
@@ -683,11 +750,7 @@ impl WireServer {
     /// counters for `who`. Called on the Execute hot
     /// path before every counter bump.
     fn principal_counters(&self, who: &str) -> Arc<ServerCounters> {
-        let mut g = self.per_principal.lock();
-        if let Some(c) = g.get(who) { return c.clone(); }
-        let c = Arc::new(ServerCounters::default());
-        g.insert(who.to_string(), c.clone());
-        c
+        self.per_principal.lock().get_or_insert(who)
     }
 
     /// ADR 0375 — Prometheus text exposition for the
@@ -3311,6 +3374,75 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0380: bounded principal registry ----------
+
+    #[test]
+    fn principal_registry_evicts_oldest_insert_when_cap_is_hit() {
+        // ADR 0380 — once the registry reaches its cap,
+        // the next new principal evicts the oldest-
+        // inserted one. Operator value is "recently
+        // seen" matters more than "first seen" for a
+        // server that's been up a long time.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(3);
+        assert_eq!(server.max_tracked_principals(), 3);
+        // Three distinct principals: all retained.
+        for who in ["alice", "bob", "carol"] {
+            let _ = server.principal_counters(who);
+        }
+        let snap = server.stats_by_principal();
+        assert_eq!(snap.len(), 3);
+        for who in ["alice", "bob", "carol"] {
+            assert!(snap.contains_key(who), "{who} must still be tracked");
+        }
+        // Fourth principal — alice (oldest-inserted)
+        // gets evicted.
+        let _ = server.principal_counters("dave");
+        let snap = server.stats_by_principal();
+        assert_eq!(snap.len(), 3);
+        assert!(!snap.contains_key("alice"),
+            "alice was oldest and must have been evicted; got {snap:?}");
+        for who in ["bob", "carol", "dave"] {
+            assert!(snap.contains_key(who));
+        }
+    }
+
+    #[test]
+    fn principal_registry_cap_zero_is_clamped_to_one() {
+        // ADR 0380 — a cap of zero would make the hot
+        // path thrash (every Execute would insert then
+        // immediately evict). Clamp to 1.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(0);
+        assert_eq!(server.max_tracked_principals(), 1);
+        let _ = server.principal_counters("alice");
+        let _ = server.principal_counters("bob");
+        let snap = server.stats_by_principal();
+        assert_eq!(snap.len(), 1);
+        assert!(snap.contains_key("bob"),
+            "bob is the most recent so it should remain");
+    }
+
+    #[test]
+    fn principal_registry_repeat_lookup_doesnt_evict_or_reorder() {
+        // ADR 0380 — looking up an EXISTING principal
+        // must not touch eviction order. FIFO is on
+        // INSERT order, not access order.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(2);
+        let _ = server.principal_counters("alice");  // oldest
+        let _ = server.principal_counters("bob");    // newest
+        // Repeated lookup of alice doesn't move her.
+        let _ = server.principal_counters("alice");
+        // New principal → alice (still oldest-inserted)
+        // gets evicted.
+        let _ = server.principal_counters("carol");
+        let snap = server.stats_by_principal();
+        assert!(!snap.contains_key("alice"));
+        assert!(snap.contains_key("bob"));
+        assert!(snap.contains_key("carol"));
     }
 
     // ---------- ADR 0379: per-principal stats ----------
