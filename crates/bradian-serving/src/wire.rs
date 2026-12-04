@@ -762,6 +762,32 @@ impl WireServer {
         counters_snapshot(&self.counters)
     }
 
+    /// ADR 0383 — reset every ADR 0374 cumulative
+    /// counter (global + per-principal), clear the ADR
+    /// 0379 principal registry, and zero the ADR 0382
+    /// eviction counter. Intended for integration tests
+    /// that want a clean-slate server between runs
+    /// without tearing down the whole handler. Not for
+    /// production use — resetting monotone counters
+    /// breaks Prometheus' `rate(…)` derivation for
+    /// the sampling window that straddles the reset.
+    ///
+    /// `max_tracked_principals` is preserved.
+    pub fn reset_stats(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Global counters.
+        self.counters.executes_ok.store(0, SeqCst);
+        self.counters.executes_err.store(0, SeqCst);
+        self.counters.duration_us_total.store(0, SeqCst);
+        self.counters.bytes_emitted_total.store(0, SeqCst);
+        self.counters.rows_returned_total.store(0, SeqCst);
+        // Per-principal registry. Preserve the cap but
+        // throw everything else away (including the
+        // eviction counter) so the server reads as fresh.
+        let mut g = self.per_principal.lock();
+        *g = PrincipalRegistry::with_cap(g.cap());
+    }
+
     /// ADR 0379 — per-principal snapshot of the five
     /// cumulative counters. Keys are the authenticated
     /// principal ids the handler bumped under; the
@@ -3475,6 +3501,71 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0383: reset_stats() ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_stats_zeroes_everything_and_preserves_the_cap() {
+        // ADR 0383 — after some activity, reset_stats()
+        // zeroes every counter (global + per-principal),
+        // clears the principal registry, zeroes the
+        // eviction counter, and preserves the cap.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine).with_max_tracked_principals(3);
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        let _ = client.execute(
+            "INSERT INTO t.public.items(id, value) VALUES(9, 900)"
+        ).await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+        // Force an eviction so there's non-zero state
+        // to reset. The live client already populated
+        // "anonymous" in the registry, so cap=3 + four
+        // more principals overflows by two — exact
+        // count depends on insertion order, so just
+        // check for non-zero.
+        let _ = server.principal_counters("alice");
+        let _ = server.principal_counters("bob");
+        let _ = server.principal_counters("carol");
+        let _ = server.principal_counters("dave");
+        assert!(server.principal_evictions() > 0,
+            "setup sanity: at least one eviction happened");
+
+        // Confirm pre-reset state is non-trivial.
+        let pre = server.stats();
+        assert!(pre.executes_ok > 0);
+        assert!(!server.stats_by_principal().is_empty());
+
+        // Reset.
+        server.reset_stats();
+
+        let post = server.stats();
+        assert_eq!(post, WireServerStats::default(),
+            "all five global counters zeroed");
+        assert!(server.stats_by_principal().is_empty(),
+            "registry cleared");
+        assert_eq!(server.principal_evictions(), 0,
+            "eviction counter zeroed");
+        assert_eq!(server.max_tracked_principals(), 3,
+            "cap preserved across reset");
+    }
+
+    #[test]
+    fn reset_stats_on_a_fresh_server_is_a_no_op() {
+        // ADR 0383 — idempotent on a fresh server.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let before = server.stats();
+        server.reset_stats();
+        let after = server.stats();
+        assert_eq!(before, after);
+        assert_eq!(after, WireServerStats::default());
     }
 
     // ---------- ADR 0382: eviction counter + cap metric ----------
