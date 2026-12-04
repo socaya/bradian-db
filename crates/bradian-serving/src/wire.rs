@@ -550,6 +550,10 @@ fn counters_snapshot(c: &ServerCounters) -> WireServerStats {
 /// `\\` → `\\\\`, `"` → `\\"`, newline → `\\n`. Every
 /// other byte passes through unmodified (including
 /// non-ASCII UTF-8).
+/// ADR 0385 — standard Prometheus text exposition
+/// media type. Unchanged since Prometheus 2.0.
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
+
 fn escape_prom_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -820,6 +824,36 @@ impl WireServer {
     /// path before every counter bump.
     fn principal_counters(&self, who: &str) -> Arc<ServerCounters> {
         self.per_principal.lock().get_or_insert(who)
+    }
+
+    /// ADR 0385 — `(body, content_type)` tuple ready to
+    /// drop into any HTTP framework. The content-type is
+    /// the standard Prometheus text exposition media
+    /// type (`text/plain; version=0.0.4`), unchanged
+    /// since Prometheus 2.0.
+    ///
+    /// Example wiring into an axum handler:
+    ///
+    /// ```rust,ignore
+    /// use axum::{routing::get, Router, extract::State, response::IntoResponse};
+    /// use std::sync::Arc;
+    /// use bradian_serving::wire::WireServer;
+    ///
+    /// async fn metrics(State(s): State<Arc<WireServer>>) -> impl IntoResponse {
+    ///     let (body, content_type) = s.stats_prometheus_response();
+    ///     ([(axum::http::header::CONTENT_TYPE, content_type)], body)
+    /// }
+    ///
+    /// let app = Router::new()
+    ///     .route("/wire/metrics", get(metrics))
+    ///     .with_state(Arc::new(wire_server));
+    /// ```
+    ///
+    /// Operators who want to combine with another
+    /// metrics source concatenate the two bodies and
+    /// serve the result as a single `/metrics` scrape.
+    pub fn stats_prometheus_response(&self) -> (String, &'static str) {
+        (self.stats_prometheus(), PROMETHEUS_CONTENT_TYPE)
     }
 
     /// ADR 0375 — Prometheus text exposition for the
@@ -3510,6 +3544,76 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0385: stats_prometheus_response ----------
+
+    #[test]
+    fn stats_prometheus_response_returns_body_and_content_type() {
+        // ADR 0385 — the helper returns the same body
+        // as `stats_prometheus()` plus the standard
+        // content-type media string.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let (body, ct) = server.stats_prometheus_response();
+        assert_eq!(ct, "text/plain; version=0.0.4");
+        assert_eq!(ct, PROMETHEUS_CONTENT_TYPE);
+        assert_eq!(body, server.stats_prometheus(),
+            "helper body must match the bare accessor");
+        // Sanity: still a valid Prometheus exposition.
+        assert!(body.contains("# HELP bradian_executes_total"));
+        assert!(body.contains("# TYPE bradian_executes_total counter"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prometheus_response_mounted_behind_axum_serves_a_scrape() {
+        // ADR 0385 — operator-facing wiring test. Mount
+        // the helper behind an axum handler, then speak
+        // raw HTTP/1.1 over the socket to verify the
+        // scrape round-trips with the right body + the
+        // right Content-Type header. We don't pull in
+        // reqwest as a dev-dep for this one test; the
+        // handshake is three lines of bytes.
+        use axum::{routing::get, Router, extract::State, response::IntoResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, engine) = fresh_engine();
+        let server = Arc::new(WireServer::new(engine));
+
+        async fn metrics(State(s): State<Arc<WireServer>>) -> impl IntoResponse {
+            let (body, content_type) = s.stats_prometheus_response();
+            ([(axum::http::header::CONTENT_TYPE, content_type)], body)
+        }
+
+        let app: Router = Router::new()
+            .route("/wire/metrics", get(metrics))
+            .with_state(server);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // GET /wire/metrics HTTP/1.1
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /wire/metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        server_handle.abort();
+
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK status line; got:\n{text}");
+        // Content-Type header carries the ADR 0385 constant.
+        assert!(text.to_lowercase().contains(
+            &format!("content-type: {}", PROMETHEUS_CONTENT_TYPE)),
+            "Content-Type header missing or wrong:\n{text}");
+        // Body carries at least one well-known metric.
+        assert!(text.contains("bradian_executes_total"),
+            "metric body missing:\n{text}");
     }
 
     // ---------- ADR 0384: cells_by_type breakdown ----------
