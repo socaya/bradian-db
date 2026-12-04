@@ -529,6 +529,24 @@ fn counters_snapshot(c: &ServerCounters) -> WireServerStats {
     }
 }
 
+/// ADR 0381 — Prometheus exposition-format label-value
+/// escape per the spec §4.1: inside a `label="…"` value,
+/// `\\` → `\\\\`, `"` → `\\"`, newline → `\\n`. Every
+/// other byte passes through unmodified (including
+/// non-ASCII UTF-8).
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"'  => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _    => out.push(c),
+        }
+    }
+    out
+}
+
 /// ADR 0368 — per-session state tracked by `WireServer`.
 /// Wraps the ADR 0359 `CancelHandle` plus the two
 /// metadata fields admin tooling needs to make useful
@@ -815,6 +833,49 @@ impl WireServer {
              # TYPE bradian_sessions_in_execute gauge\n\
              bradian_sessions_in_execute {}",
             in_execute);
+        // ADR 0381 — per-principal counters. Separate
+        // metric names from the aggregates above so a
+        // scraper summing both doesn't double-count.
+        // Cardinality is bounded by the ADR 0380 cap
+        // (default 1024); label values are escaped for
+        // Prometheus (\\, \", \n).
+        let per_principal = self.stats_by_principal();
+        let _ = writeln!(out,
+            "# HELP bradian_executes_by_principal_total completed Execute requests per authenticated principal\n\
+             # TYPE bradian_executes_by_principal_total counter");
+        for (who, ps) in &per_principal {
+            let esc = escape_prom_label(who);
+            let _ = writeln!(out,
+                "bradian_executes_by_principal_total{{principal=\"{esc}\",status=\"ok\"}} {}",
+                ps.executes_ok);
+            let _ = writeln!(out,
+                "bradian_executes_by_principal_total{{principal=\"{esc}\",status=\"err\"}} {}",
+                ps.executes_err);
+        }
+        let _ = writeln!(out,
+            "# HELP bradian_execute_duration_us_by_principal_total cumulative Execute duration per principal, microseconds\n\
+             # TYPE bradian_execute_duration_us_by_principal_total counter");
+        for (who, ps) in &per_principal {
+            let _ = writeln!(out,
+                "bradian_execute_duration_us_by_principal_total{{principal=\"{}\"}} {}",
+                escape_prom_label(who), ps.duration_us_total);
+        }
+        let _ = writeln!(out,
+            "# HELP bradian_execute_bytes_emitted_by_principal_total cumulative RowSet payload bytes per principal\n\
+             # TYPE bradian_execute_bytes_emitted_by_principal_total counter");
+        for (who, ps) in &per_principal {
+            let _ = writeln!(out,
+                "bradian_execute_bytes_emitted_by_principal_total{{principal=\"{}\"}} {}",
+                escape_prom_label(who), ps.bytes_emitted_total);
+        }
+        let _ = writeln!(out,
+            "# HELP bradian_execute_rows_returned_by_principal_total cumulative rows emitted per principal\n\
+             # TYPE bradian_execute_rows_returned_by_principal_total counter");
+        for (who, ps) in &per_principal {
+            let _ = writeln!(out,
+                "bradian_execute_rows_returned_by_principal_total{{principal=\"{}\"}} {}",
+                escape_prom_label(who), ps.rows_returned_total);
+        }
         out
     }
 
@@ -3374,6 +3435,88 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0381: Prometheus per-principal labels ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_prometheus_emits_per_principal_lines_after_activity() {
+        // ADR 0381 — a server with one Execute shows
+        // one per-principal series for each of the four
+        // counters (executes/duration/bytes/rows). The
+        // HELP + TYPE lines appear even when the map is
+        // empty; the samples appear only after activity.
+        let (_dir, engine) = fresh_engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine);
+        // Fresh server: HELP + TYPE for the per-principal
+        // metrics but no samples.
+        let before = server.stats_prometheus();
+        for metric in [
+            "bradian_executes_by_principal_total",
+            "bradian_execute_duration_us_by_principal_total",
+            "bradian_execute_bytes_emitted_by_principal_total",
+            "bradian_execute_rows_returned_by_principal_total",
+        ] {
+            assert!(before.contains(&format!("# HELP {metric}")));
+            assert!(before.contains(&format!("# TYPE {metric}")));
+            // No samples yet (no principal has been
+            // bumped).
+            assert!(!before.lines().any(|l|
+                l.starts_with(&format!("{metric}{{"))),
+                "pre-activity output should have no samples for {metric}:\n{before}");
+        }
+
+        let s2 = server.clone();
+        let server_handle = tokio::spawn(async move { s2.serve_one(&listener).await });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let after = server.stats_prometheus();
+        // Plaintext path → "anonymous".
+        assert!(after.contains(
+            r#"bradian_executes_by_principal_total{principal="anonymous",status="ok"} 1"#
+        ), "post-activity output missing per-principal sample:\n{after}");
+        assert!(after.contains(
+            r#"bradian_executes_by_principal_total{principal="anonymous",status="err"} 0"#
+        ));
+        assert!(after.contains(
+            r#"bradian_execute_rows_returned_by_principal_total{principal="anonymous"} 2"#
+        ));
+    }
+
+    #[test]
+    fn escape_prom_label_escapes_backslash_quote_and_newline() {
+        // ADR 0381 — Prometheus exposition §4.1 label-
+        // value escape rules.
+        assert_eq!(escape_prom_label(r#"a\b"c"#), r#"a\\b\"c"#);
+        assert_eq!(escape_prom_label("line1\nline2"), r"line1\nline2");
+        // Plain ASCII and non-ASCII UTF-8 pass through
+        // unchanged.
+        assert_eq!(escape_prom_label("plain"), "plain");
+        assert_eq!(escape_prom_label("über"),  "über");
+    }
+
+    #[test]
+    fn stats_prometheus_escapes_principal_names_with_quotes() {
+        // ADR 0381 — a mischievous principal name
+        // containing `"` or `\\` would otherwise break
+        // the exposition format. Verify the escape fires.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        // Directly bump the counters under an escaping-
+        // sensitive principal name.
+        let pc = server.principal_counters(r#"mal"icious\name"#);
+        pc.record_rows(100, 50, 2);
+        let text = server.stats_prometheus();
+        // The inner `"` is escaped as `\"`, the `\` as
+        // `\\`.
+        assert!(text.contains(
+            r#"bradian_executes_by_principal_total{principal="mal\"icious\\name",status="ok"} 1"#
+        ), "escape not applied to principal name:\n{text}");
     }
 
     // ---------- ADR 0380: bounded principal registry ----------
