@@ -38,6 +38,37 @@ pub struct BytesByType {
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
 
+/// ADR 0384 — per-WireType cell COUNT breakdown of
+/// an Execute reply. Shape mirrors `BytesByType`
+/// exactly so operators can pair the two:
+///
+///     mean_bytes_per_cell = bytes_by_type.int64
+///                         / cells_by_type.int64
+///
+/// Zero-valued buckets omitted via the shared
+/// `is_zero` helper.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CellsByType {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub null:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bool:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int32:        u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int64:        u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decimal:      u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub string:       u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub timestamp_tz: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uuid:         u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub json:         u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub timestamp_ms: i64,
@@ -92,6 +123,12 @@ pub struct AuditEntry {
     /// cell or a million small Int64s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_by_type: Option<BytesByType>,
+    /// ADR 0384 — cell COUNT breakdown by WireType.
+    /// Present whenever `bytes_by_type` is populated
+    /// (execute_rows + pressure_deny). Operators pair
+    /// the two to compute mean cell size per type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells_by_type: Option<CellsByType>,
     /// ADR 0358 — client-attached statement deadline
     /// (ADR 0357) echoed into audit so operators can
     /// spot near-miss timeouts by comparing
@@ -164,6 +201,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             bytes_by_type: None,
+            cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         })
@@ -194,6 +232,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             bytes_by_type: None,
+            cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -210,6 +249,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             bytes_by_type: None,
+            cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -250,6 +290,7 @@ mod tests {
             affected_rows: None,
             bytes_emitted: None,
             bytes_by_type: None,
+            cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();
@@ -266,6 +307,7 @@ mod tests {
             affected_rows: Some(7),
             bytes_emitted: None,
             bytes_by_type: None,
+            cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None,
         }).unwrap();

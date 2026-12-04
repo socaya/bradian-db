@@ -172,31 +172,33 @@ fn wire_value_bytes(v: &WireValue) -> usize {
     }
 }
 
-/// ADR 0373 — per-WireType cumulative byte count across
-/// every cell of a result set. One pass over the data
-/// (matches the single-pass accounting
-/// `wire_value_bytes` already does); zero-valued buckets
-/// are omitted from the JSONL via the
-/// `BytesByType`'s `skip_serializing_if`.
-fn compute_bytes_by_type(rows: &[Vec<WireValue>]) -> bradian_security::BytesByType {
+/// ADR 0373 + 0384 — per-WireType breakdown of a result
+/// set in one pass: cumulative byte count and cumulative
+/// cell count, both keyed by `WireType`. Zero-valued
+/// buckets are omitted from the JSONL via
+/// `BytesByType` and `CellsByType`'s `skip_serializing_if`.
+fn compute_by_type(rows: &[Vec<WireValue>])
+    -> (bradian_security::BytesByType, bradian_security::CellsByType)
+{
     let mut b = bradian_security::BytesByType::default();
+    let mut c = bradian_security::CellsByType::default();
     for row in rows {
         for cell in row {
             let n = wire_value_bytes(cell) as u64;
             match cell {
-                WireValue::Null              => b.null         += n,
-                WireValue::Bool { .. }       => b.bool         += n,
-                WireValue::Int32 { .. }      => b.int32        += n,
-                WireValue::Int64 { .. }      => b.int64        += n,
-                WireValue::Decimal { .. }    => b.decimal      += n,
-                WireValue::String { .. }     => b.string       += n,
-                WireValue::TimestampTz { .. }=> b.timestamp_tz += n,
-                WireValue::Uuid { .. }       => b.uuid         += n,
-                WireValue::Json { .. }       => b.json         += n,
+                WireValue::Null              => { b.null         += n; c.null         += 1; }
+                WireValue::Bool { .. }       => { b.bool         += n; c.bool         += 1; }
+                WireValue::Int32 { .. }      => { b.int32        += n; c.int32        += 1; }
+                WireValue::Int64 { .. }      => { b.int64        += n; c.int64        += 1; }
+                WireValue::Decimal { .. }    => { b.decimal      += n; c.decimal      += 1; }
+                WireValue::String { .. }     => { b.string       += n; c.string       += 1; }
+                WireValue::TimestampTz { .. }=> { b.timestamp_tz += n; c.timestamp_tz += 1; }
+                WireValue::Uuid { .. }       => { b.uuid         += n; c.uuid         += 1; }
+                WireValue::Json { .. }       => { b.json         += n; c.json         += 1; }
             }
         }
     }
-    b
+    (b, c)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1392,11 +1394,13 @@ impl WireServer {
                                 (columns.iter().map(|c| c.len()).sum::<usize>()
                                     + rows.iter().flatten()
                                         .map(wire_value_bytes).sum::<usize>()) as u64;
-                            // ADR 0373 — per-type breakdown
-                            // so operators can see whether
-                            // the bytes come from one giant
-                            // Json cell or a million Int64s.
-                            let bytes_by_type = compute_bytes_by_type(&rows);
+                            // ADR 0373 + 0384 — per-type
+                            // breakdown (bytes AND cell
+                            // counts) so operators can see
+                            // both "the cost sits in one
+                            // 10 MB Json cell" and "a
+                            // million Int64 cells".
+                            let (bytes_by_type, cells_by_type) = compute_by_type(&rows);
                             // ADR 0337 — admit the result
                             // set against the memory
                             // pressure harness before
@@ -1421,6 +1425,7 @@ impl WireServer {
                                             duration_ms: elapsed_ms(), duration_us: elapsed_us(),
                                             bytes_emitted: Some(payload_bytes),
                                             bytes_by_type: Some(bytes_by_type.clone()),
+                                            cells_by_type: Some(cells_by_type.clone()),
                                             deadline_ms,
                                             ..Default::default()
                                         });
@@ -1468,6 +1473,7 @@ impl WireServer {
                                 rows_returned: Some(rows_returned as u64),
                                 bytes_emitted: Some(payload_bytes),
                                 bytes_by_type: Some(bytes_by_type.clone()),
+                                cells_by_type: Some(cells_by_type.clone()),
                                 deadline_ms,
                                 ..Default::default()
                             });
@@ -1564,7 +1570,7 @@ impl WireServer {
                 action, target, plan_fingerprint, detail,
                 duration_ms, duration_us, rows_returned,
                 affected_rows, bytes_emitted, bytes_by_type,
-                deadline_ms, cancel_cause,
+                cells_by_type, deadline_ms, cancel_cause,
             } = fields;
             let entry = bradian_security::AuditEntry {
                 timestamp_ms: ts,
@@ -1579,6 +1585,7 @@ impl WireServer {
                 affected_rows,
                 bytes_emitted,
                 bytes_by_type,
+                cells_by_type,
                 deadline_ms,
                 cancel_cause,
             };
@@ -1624,6 +1631,8 @@ struct WireAuditFields {
     /// ADR 0373 — per-WireType breakdown of
     /// `bytes_emitted`; present whenever bytes_emitted is.
     bytes_by_type: Option<bradian_security::BytesByType>,
+    /// ADR 0384 — per-WireType cell count companion.
+    cells_by_type: Option<bradian_security::CellsByType>,
     deadline_ms: Option<u64>,
     cancel_cause: Option<String>,
 }
@@ -3501,6 +3510,77 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0384: cells_by_type breakdown ----------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_cells_by_type_counts_per_wire_type() {
+        // ADR 0384 — 2 rows × 2 BIGINT columns →
+        // cells_by_type.int64 == 4; every other key is
+        // omitted from the JSONL (skip_serializing_if on
+        // zero). Byte count stays int64 = 4*8 = 32.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let mut client = WireClient::connect(addr, "a").await.unwrap();
+        let _ = client.execute("SELECT id, value FROM t.public.items").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        let exec = entries.iter()
+            .find(|e| e["action"] == "execute_rows")
+            .expect("execute_rows entry present");
+
+        let by_cells = &exec["cells_by_type"];
+        assert!(by_cells.is_object(), "cells_by_type must be an object");
+        assert_eq!(by_cells["int64"].as_u64(), Some(4));
+        for key in ["null", "bool", "int32", "decimal",
+                    "string", "timestamp_tz", "uuid", "json"]
+        {
+            assert!(by_cells.get(key).is_none(),
+                "cells_by_type.{key} must be omitted when zero; got {by_cells:?}");
+        }
+        // Paired consistency: int64 bytes / cells = 8.
+        let b = exec["bytes_by_type"]["int64"].as_u64().unwrap();
+        let c = by_cells["int64"].as_u64().unwrap();
+        assert_eq!(b / c, 8, "mean int64 cell size must be 8 bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_session_lifecycle_entries_still_omit_cells_by_type() {
+        // ADR 0384 regression guard: the new field must
+        // not land on session_open / session_close.
+        let (_dir, engine) = fresh_engine();
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = WireServer::new(engine)
+            .with_audit_log(Arc::new(
+                bradian_security::AuditLog::open(log_path.clone()).unwrap()));
+        let server_handle = tokio::spawn(async move {
+            server.serve_one(&listener).await
+        });
+        let client = WireClient::connect(addr, "a").await.unwrap();
+        client.bye().await.unwrap();
+        server_handle.await.unwrap().unwrap();
+
+        let entries = read_audit(&log_path);
+        for action in ["session_open", "session_close"] {
+            let e = entries.iter().find(|e| e["action"] == action).unwrap();
+            assert!(e.get("cells_by_type").is_none(),
+                "{action} must not carry cells_by_type");
+        }
     }
 
     // ---------- ADR 0383: reset_stats() ----------

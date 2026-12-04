@@ -16,7 +16,7 @@ pub mod jwks;
 pub mod principal;
 pub mod token;
 
-pub use audit::{AuditEntry, AuditLog, BytesByType};
+pub use audit::{AuditEntry, AuditLog, BytesByType, CellsByType};
 pub use authz::{cache_key, policy_predicate, PolicyContext};
 pub use cert_principal::{
     extract_common_name, extract_san_dns_names,
