@@ -424,6 +424,13 @@ pub(crate) struct PrincipalRegistry {
     pub(crate) inner: std::collections::HashMap<String, Arc<ServerCounters>>,
     order: std::collections::VecDeque<String>,
     cap: usize,
+    /// ADR 0382 — monotone counter of principals evicted
+    /// by the FIFO policy. Surfaces as
+    /// `WireServer::principal_evictions()` and
+    /// `bradian_principal_evictions_total` in Prometheus
+    /// so operators know the cap has kicked in and can
+    /// decide whether to raise it.
+    evictions: u64,
 }
 
 impl PrincipalRegistry {
@@ -434,14 +441,21 @@ impl PrincipalRegistry {
             // Zero would make the map perpetually empty
             // and the hot path thrash; clamp to at least 1.
             cap: cap.max(1),
+            evictions: 0,
         }
     }
     pub(crate) fn cap(&self) -> usize { self.cap }
+    pub(crate) fn evictions(&self) -> u64 { self.evictions }
     pub(crate) fn get_or_insert(&mut self, who: &str) -> Arc<ServerCounters> {
         if let Some(c) = self.inner.get(who) { return c.clone(); }
         if self.inner.len() >= self.cap {
             if let Some(evict) = self.order.pop_front() {
                 self.inner.remove(&evict);
+                // ADR 0382 — bump the eviction counter
+                // AFTER the entry is actually removed so a
+                // reader sees `evictions >= N` only when
+                // at least N principals were truly dropped.
+                self.evictions = self.evictions.saturating_add(1);
             }
         }
         let c = Arc::new(ServerCounters::default());
@@ -726,6 +740,15 @@ impl WireServer {
         self.per_principal.lock().cap()
     }
 
+    /// ADR 0382 — cumulative count of principals the
+    /// FIFO cap has evicted since the server opened.
+    /// A non-zero value tells an operator the cap kicked
+    /// in — raise `max_tracked_principals` if they want
+    /// per-principal visibility to survive longer.
+    pub fn principal_evictions(&self) -> u64 {
+        self.per_principal.lock().evictions()
+    }
+
     /// ADR 0374 — snapshot of the server's cumulative
     /// Execute counters. Lock-free; all five values are
     /// read with SeqCst loads so a reader sees a
@@ -833,6 +856,23 @@ impl WireServer {
              # TYPE bradian_sessions_in_execute gauge\n\
              bradian_sessions_in_execute {}",
             in_execute);
+        // ADR 0382 — cumulative evictions from the ADR
+        // 0380 bounded principal registry. Non-zero
+        // means the cap kicked in.
+        let (evictions, cap) = {
+            let g = self.per_principal.lock();
+            (g.evictions(), g.cap())
+        };
+        let _ = writeln!(out,
+            "# HELP bradian_principal_evictions_total principals evicted by the ADR 0380 FIFO cap\n\
+             # TYPE bradian_principal_evictions_total counter\n\
+             bradian_principal_evictions_total {}",
+            evictions);
+        let _ = writeln!(out,
+            "# HELP bradian_principal_cap configured maximum number of tracked principals\n\
+             # TYPE bradian_principal_cap gauge\n\
+             bradian_principal_cap {}",
+            cap);
         // ADR 0381 — per-principal counters. Separate
         // metric names from the aggregates above so a
         // scraper summing both doesn't double-count.
@@ -3435,6 +3475,52 @@ mod tests {
         let _ = read_frame(&mut tokio::io::BufReader::new(
             &mut client_stream_of(&mut client))).await;
         server_handle.await.unwrap().unwrap();
+    }
+
+    // ---------- ADR 0382: eviction counter + cap metric ----------
+
+    #[test]
+    fn principal_evictions_counter_bumps_when_cap_fires() {
+        // ADR 0382 — the eviction counter is zero on a
+        // fresh server; stays zero while the cap isn't
+        // hit; bumps by 1 for each principal evicted;
+        // Prometheus emits the metric with the right
+        // HELP + TYPE lines.
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(2);
+        assert_eq!(server.principal_evictions(), 0,
+            "fresh server reports zero evictions");
+
+        // Fill to cap — no evictions yet.
+        let _ = server.principal_counters("alice");
+        let _ = server.principal_counters("bob");
+        assert_eq!(server.principal_evictions(), 0);
+
+        // Third principal → one eviction.
+        let _ = server.principal_counters("carol");
+        assert_eq!(server.principal_evictions(), 1);
+
+        // Fourth → two evictions.
+        let _ = server.principal_counters("dave");
+        assert_eq!(server.principal_evictions(), 2);
+
+        // Repeated lookup of an existing principal
+        // doesn't evict.
+        let _ = server.principal_counters("carol");
+        assert_eq!(server.principal_evictions(), 2,
+            "cache hit must not bump evictions");
+
+        // Prometheus exposition picks up both counters.
+        let text = server.stats_prometheus();
+        assert!(text.contains(
+            "# HELP bradian_principal_evictions_total"
+        ));
+        assert!(text.contains(
+            "# TYPE bradian_principal_evictions_total counter"
+        ));
+        assert!(text.contains("bradian_principal_evictions_total 2"),
+            "expected evictions_total=2 after 4 distinct inserts with cap=2:\n{text}");
+        assert!(text.contains("bradian_principal_cap 2"));
     }
 
     // ---------- ADR 0381: Prometheus per-principal labels ----------
