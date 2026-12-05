@@ -96,8 +96,20 @@ export const api = {
 
   // ADR 0387 — tail the audit JSONL. `limit` is clamped
   // server-side to [1, 1000].
-  auditTail: (limit = 100) =>
-    request<AuditTailResponse>(
-      `/api/analytics/v1/audit/tail?limit=${Math.max(1, Math.min(1000, limit))}`,
-    ),
+  // ADR 0388 — optional server-side filters. Passing any
+  // of principal/action/since_ms narrows the window
+  // before the `limit` trailing-slice is taken, so a
+  // busy log with one dominant principal doesn't flush
+  // smaller principals out of view.
+  auditTail: (
+    limit = 100,
+    filters: { principal?: string; action?: string; since_ms?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    params.set('limit', String(Math.max(1, Math.min(1000, limit))));
+    if (filters.principal) params.set('principal', filters.principal);
+    if (filters.action) params.set('action', filters.action);
+    if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
+    return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
+  },
 };

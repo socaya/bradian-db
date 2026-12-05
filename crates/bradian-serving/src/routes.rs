@@ -81,12 +81,23 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
     )
 }
 
-/// ADR 0387 — query string for the audit-tail route.
-/// `limit` is clamped to `[1, 1000]` so an operator
-/// can't accidentally ask for the whole file.
+/// ADR 0387 + 0388 — query string for the audit-tail
+/// route. `limit` is clamped to `[1, 1000]`; the three
+/// optional filters narrow the window server-side so
+/// the response always contains at most `limit`
+/// matching rows (not `limit` raw lines of which
+/// most get discarded).
 #[derive(Debug, Deserialize)]
 pub struct AuditTailParams {
     pub limit: Option<usize>,
+    /// ADR 0388 — exact-match principal filter.
+    pub principal: Option<String>,
+    /// ADR 0388 — exact-match action filter
+    /// (`execute_rows`, `session_cancel`, etc.).
+    pub action: Option<String>,
+    /// ADR 0388 — keep only entries whose
+    /// `timestamp_ms >= since_ms`.
+    pub since_ms: Option<i64>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -107,14 +118,18 @@ async fn audit_tail(
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let path = state.audit_log_path.read().clone();
     let Some(path) = path else {
-        // No audit log attached — empty tail, no errors.
-        // Operators running without the audit sink see
-        // a clean empty response rather than a 404.
         return Ok(Json(AuditTailResponse {
             entries: Vec::new(), parse_errors: 0,
         }));
     };
-    tokio::task::spawn_blocking(move || tail_audit(&path, limit))
+    // ADR 0388 — fold filters into a single predicate
+    // the tail helper applies to each parsed entry.
+    let filters = AuditTailFilters {
+        principal: params.principal,
+        action:    params.action,
+        since_ms:  params.since_ms,
+    };
+    tokio::task::spawn_blocking(move || tail_audit(&path, limit, &filters))
         .await
         .map_err(|_| ApiErrorResponse {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -129,15 +144,42 @@ async fn audit_tail(
         })
 }
 
-/// Read the last `limit` lines of a JSONL file, parsing
-/// each as a `bradian_security::AuditEntry`. Streams
-/// the file so a 10 GB log doesn't OOM; keeps only the
-/// trailing `limit` lines in memory via a bounded
-/// `VecDeque`. Non-fatal parse errors (half-written
-/// tail line during rotation) are counted but don't
-/// fail the request.
+/// ADR 0388 — flattened filter bag passed to the
+/// tail helper. All fields `None` → no filtering,
+/// identical to the ADR 0387 shape.
+#[derive(Debug, Default)]
+struct AuditTailFilters {
+    principal: Option<String>,
+    action:    Option<String>,
+    since_ms:  Option<i64>,
+}
+
+impl AuditTailFilters {
+    fn matches(&self, entry: &bradian_security::AuditEntry) -> bool {
+        if let Some(p) = &self.principal {
+            if &entry.principal_id != p { return false; }
+        }
+        if let Some(a) = &self.action {
+            if &entry.action != a { return false; }
+        }
+        if let Some(t) = self.since_ms {
+            if entry.timestamp_ms < t { return false; }
+        }
+        true
+    }
+}
+
+/// ADR 0387 + 0388 — tail the last `limit` entries of
+/// the JSONL audit log that MATCH `filters`.
+///
+/// The naive "keep last N raw lines then filter" would
+/// under-fill when the filter drops matches; we instead
+/// stream, parse, filter, and keep the trailing `limit`
+/// MATCHING entries in a bounded `VecDeque`. Non-fatal
+/// parse errors (half-written tail line during
+/// rotation) are counted but don't fail the request.
 fn tail_audit(
-    path: &std::path::Path, limit: usize,
+    path: &std::path::Path, limit: usize, filters: &AuditTailFilters,
 ) -> std::io::Result<AuditTailResponse> {
     use std::io::{BufRead, BufReader};
     use std::collections::VecDeque;
@@ -146,22 +188,21 @@ fn tail_audit(
     }
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
-    let mut window: VecDeque<String> = VecDeque::with_capacity(limit);
+    let mut window: VecDeque<bradian_security::AuditEntry> =
+        VecDeque::with_capacity(limit);
+    let mut parse_errors = 0usize;
     for line in reader.lines() {
         let line = line?;
         if line.is_empty() { continue; }
+        let entry: bradian_security::AuditEntry = match serde_json::from_str(&line) {
+            Ok(e)  => e,
+            Err(_) => { parse_errors += 1; continue; }
+        };
+        if !filters.matches(&entry) { continue; }
         if window.len() == limit { window.pop_front(); }
-        window.push_back(line);
+        window.push_back(entry);
     }
-    let mut entries = Vec::with_capacity(window.len());
-    let mut parse_errors = 0usize;
-    for line in window {
-        match serde_json::from_str::<bradian_security::AuditEntry>(&line) {
-            Ok(entry) => entries.push(entry),
-            Err(_)    => parse_errors += 1,
-        }
-    }
-    Ok(AuditTailResponse { entries, parse_errors })
+    Ok(AuditTailResponse { entries: window.into(), parse_errors })
 }
 
 /// Serve the API alongside a built static UI. `ui_dir` must contain `index.html` plus

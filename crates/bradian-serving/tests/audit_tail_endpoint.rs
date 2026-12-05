@@ -36,9 +36,13 @@ fn seed_audit_log(entries: &[AuditEntry]) -> std::path::PathBuf {
 }
 
 fn sample_entry(ts: i64, action: &str) -> AuditEntry {
+    sample_entry_as(ts, action, "alice")
+}
+
+fn sample_entry_as(ts: i64, action: &str, principal: &str) -> AuditEntry {
     AuditEntry {
         timestamp_ms: ts,
-        principal_id: "alice".into(),
+        principal_id: principal.into(),
         action: action.into(),
         target: "t.public.items".into(),
         plan_fingerprint: Some("f".repeat(64)),
@@ -173,5 +177,152 @@ async fn audit_tail_counts_a_malformed_line_but_keeps_valid_ones() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["entries"].as_array().unwrap().len(), 2);
     assert_eq!(v["parse_errors"].as_u64(), Some(1));
+}
+
+// ---------- ADR 0388: server-side filters ----------
+
+#[tokio::test]
+async fn audit_tail_principal_filter_narrows_to_just_that_user() {
+    // ADR 0388 — three principals, two of them noise.
+    // Filter=alice returns only the two alice entries,
+    // oldest→newest.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+        sample_entry_as(3, "execute_rows", "alice"),
+        sample_entry_as(4, "execute_rows", "carol"),
+    ]);
+    state.attach_audit_log_path(path);
+
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for e in entries { assert_eq!(e["principal_id"].as_str(), Some("alice")); }
+    assert_eq!(entries[0]["timestamp_ms"].as_i64(), Some(1));
+    assert_eq!(entries[1]["timestamp_ms"].as_i64(), Some(3));
+}
+
+#[tokio::test]
+async fn audit_tail_action_filter_keeps_only_matching_actions() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "execute_command"),
+        sample_entry(3, "execute_rows"),
+        sample_entry(4, "session_cancel"),
+    ]);
+    state.attach_audit_log_path(path);
+
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?action=execute_rows")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for e in entries { assert_eq!(e["action"].as_str(), Some("execute_rows")); }
+}
+
+#[tokio::test]
+async fn audit_tail_since_ms_filter_drops_older_entries() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(10, "execute_rows"),
+        sample_entry(20, "execute_rows"),
+        sample_entry(30, "execute_rows"),
+    ]);
+    state.attach_audit_log_path(path);
+
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?since_ms=20")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["timestamp_ms"].as_i64(), Some(20));
+    assert_eq!(entries[1]["timestamp_ms"].as_i64(), Some(30));
+}
+
+#[tokio::test]
+async fn audit_tail_combined_filters_are_anded() {
+    // ADR 0388 — multiple filters are AND'd. Only
+    // entries that match ALL supplied filters survive.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(10, "execute_rows",    "alice"),
+        sample_entry_as(20, "execute_command", "alice"),
+        sample_entry_as(30, "execute_rows",    "bob"),
+        sample_entry_as(40, "execute_rows",    "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?principal=alice&action=execute_rows&since_ms=20")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    // Only the ts=40 alice/execute_rows entry matches
+    // all three filters.
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["timestamp_ms"].as_i64(), Some(40));
+    assert_eq!(entries[0]["principal_id"].as_str(), Some("alice"));
+    assert_eq!(entries[0]["action"].as_str(), Some("execute_rows"));
+}
+
+#[tokio::test]
+async fn audit_tail_limit_applies_after_filtering() {
+    // ADR 0388 — the "last N MATCHES" guarantee: with
+    // 10 alice entries + 10 bob entries, filter=alice
+    // limit=3 returns the last 3 alice entries (not
+    // 3 raw lines from the tail that happen to be all
+    // bob).
+    let mut seed = Vec::new();
+    for i in 1..=10 {
+        seed.push(sample_entry_as(i, "execute_rows", "alice"));
+        seed.push(sample_entry_as(i + 100, "execute_rows", "bob"));
+    }
+    let state = make_state();
+    let path = seed_audit_log(&seed);
+    state.attach_audit_log_path(path);
+
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?principal=alice&limit=3")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    // Last three alice timestamps: 8, 9, 10.
+    for e in entries { assert_eq!(e["principal_id"].as_str(), Some("alice")); }
+    assert_eq!(entries[0]["timestamp_ms"].as_i64(), Some(8));
+    assert_eq!(entries[2]["timestamp_ms"].as_i64(), Some(10));
 }
 
