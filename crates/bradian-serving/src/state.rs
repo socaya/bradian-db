@@ -20,6 +20,14 @@ pub struct ServerState {
     /// ADR 0169 — shared metrics registry powering the
     /// public `/metrics` Prometheus endpoint.
     pub metrics: bradian_relational::metrics::MetricsRegistry,
+    /// ADR 0386 — optional reference to a live
+    /// `WireServer`. When set, `/metrics` concatenates
+    /// the analytical-engine Prometheus output with the
+    /// wire-server exposition (ADRs 0375/0381/0382/0384)
+    /// so operators get both sources from one scrape.
+    /// `None` keeps the pre-0386 behaviour of serving
+    /// only the analytical registry.
+    pub wire_server: RwLock<Option<Arc<crate::wire::WireServer>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +63,15 @@ impl ServerState {
             jobs: JobRegistry::new(),
             api_tokens: TokenStore::new(),
             metrics: bradian_relational::metrics::MetricsRegistry::new(),
+            wire_server: RwLock::new(None),
         })
+    }
+
+    /// ADR 0386 — install an `Arc<WireServer>` reference
+    /// so `/metrics` includes its exposition alongside
+    /// the analytical-engine registry. Overwrites any
+    /// previously-installed server.
+    pub fn attach_wire_server(&self, server: Arc<crate::wire::WireServer>) {
+        *self.wire_server.write() = Some(server);
     }
 }

@@ -57,10 +57,21 @@ pub fn api_router(state: SharedState) -> Router {
 }
 
 async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse {
-    let body = state.metrics.render_prometheus();
+    // ADR 0386 — concatenate the analytical registry's
+    // Prometheus exposition with the wire-server's
+    // exposition when one is attached. A blank line
+    // between the two bodies keeps scraper parsers
+    // happy. Content-Type is the same for both halves.
+    let mut body = state.metrics.render_prometheus();
+    if let Some(wire) = state.wire_server.read().as_ref() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&wire.stats_prometheus());
+    }
     (
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],
         body,
     )
 }
