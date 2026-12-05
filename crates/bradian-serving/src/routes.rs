@@ -41,6 +41,11 @@ pub fn api_router(state: SharedState) -> Router {
         .route("/api/analytics/v1/jobs", get(list_jobs).post(submit_async_query))
         .route("/api/analytics/v1/jobs/:id", get(get_job))
         .route("/api/analytics/v1/jobs/:id/cancel", post(cancel_job))
+        // ADR 0387 — tail the audit JSONL. Admin-only
+        // read; limited to a bounded `limit` so an
+        // operator can't accidentally page in a 10 GB
+        // log.
+        .route("/api/analytics/v1/audit/tail", get(audit_tail))
         .merge(crate::dhis2_compat::dhis2_routes())
         // Protect every analytical and DHIS2 endpoint before applying the public health route.
         .route_layer(middleware::from_fn_with_state(
@@ -74,6 +79,89 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],
         body,
     )
+}
+
+/// ADR 0387 — query string for the audit-tail route.
+/// `limit` is clamped to `[1, 1000]` so an operator
+/// can't accidentally ask for the whole file.
+#[derive(Debug, Deserialize)]
+pub struct AuditTailParams {
+    pub limit: Option<usize>,
+}
+
+/// ADR 0387 — response body: ordered oldest→newest
+/// window of the last `limit` audit entries. Entries
+/// that fail to parse are skipped with a `parse_errors`
+/// count in the envelope so a half-written tail line
+/// mid-rotation doesn't fail the whole scrape.
+#[derive(Debug, Serialize)]
+pub struct AuditTailResponse {
+    pub entries: Vec<bradian_security::AuditEntry>,
+    pub parse_errors: usize,
+}
+
+async fn audit_tail(
+    State(state): State<SharedState>,
+    axum::extract::Query(params): axum::extract::Query<AuditTailParams>,
+) -> Result<Json<AuditTailResponse>, ApiErrorResponse> {
+    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
+    let path = state.audit_log_path.read().clone();
+    let Some(path) = path else {
+        // No audit log attached — empty tail, no errors.
+        // Operators running without the audit sink see
+        // a clean empty response rather than a 404.
+        return Ok(Json(AuditTailResponse {
+            entries: Vec::new(), parse_errors: 0,
+        }));
+    };
+    tokio::task::spawn_blocking(move || tail_audit(&path, limit))
+        .await
+        .map_err(|_| ApiErrorResponse {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: crate::error::ApiError::new("audit_tail_panic",
+                "audit tail task panicked"),
+        })?
+        .map(Json)
+        .map_err(|e| ApiErrorResponse {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: crate::error::ApiError::new("audit_tail_io",
+                format!("audit tail: {e}")),
+        })
+}
+
+/// Read the last `limit` lines of a JSONL file, parsing
+/// each as a `bradian_security::AuditEntry`. Streams
+/// the file so a 10 GB log doesn't OOM; keeps only the
+/// trailing `limit` lines in memory via a bounded
+/// `VecDeque`. Non-fatal parse errors (half-written
+/// tail line during rotation) are counted but don't
+/// fail the request.
+fn tail_audit(
+    path: &std::path::Path, limit: usize,
+) -> std::io::Result<AuditTailResponse> {
+    use std::io::{BufRead, BufReader};
+    use std::collections::VecDeque;
+    if !path.exists() {
+        return Ok(AuditTailResponse { entries: Vec::new(), parse_errors: 0 });
+    }
+    let file = std::fs::File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut window: VecDeque<String> = VecDeque::with_capacity(limit);
+    for line in reader.lines() {
+        let line = line?;
+        if line.is_empty() { continue; }
+        if window.len() == limit { window.pop_front(); }
+        window.push_back(line);
+    }
+    let mut entries = Vec::with_capacity(window.len());
+    let mut parse_errors = 0usize;
+    for line in window {
+        match serde_json::from_str::<bradian_security::AuditEntry>(&line) {
+            Ok(entry) => entries.push(entry),
+            Err(_)    => parse_errors += 1,
+        }
+    }
+    Ok(AuditTailResponse { entries, parse_errors })
 }
 
 /// Serve the API alongside a built static UI. `ui_dir` must contain `index.html` plus

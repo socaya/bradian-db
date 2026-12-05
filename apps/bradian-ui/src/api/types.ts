@@ -170,3 +170,30 @@ export interface JobRecord {
   error?: string;
   submitted_by?: string;
 }
+
+// ADR 0387 — one line of the ADR 0345→0384 audit
+// JSONL. Fields are optional because the wire handler
+// sets different subsets per action (execute_rows
+// carries rows/bytes but session_open doesn't).
+export interface AuditEntry {
+  timestamp_ms: number;
+  principal_id: string;
+  action: string;
+  target: string;
+  plan_fingerprint?: string;
+  detail?: string;
+  duration_ms?: number;
+  duration_us?: number;
+  rows_returned?: number;
+  affected_rows?: number;
+  bytes_emitted?: number;
+  bytes_by_type?: Record<string, number>;
+  cells_by_type?: Record<string, number>;
+  deadline_ms?: number;
+  cancel_cause?: string;
+}
+
+export interface AuditTailResponse {
+  entries: AuditEntry[];
+  parse_errors: number;
+}

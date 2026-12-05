@@ -3,6 +3,7 @@
 // 410 (cancelled), 500 (internal) and show the right state.
 
 import type {
+  AuditTailResponse,
   CatalogSummary,
   DataProduct,
   EngineHealth,
@@ -92,4 +93,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ request: request_, submitted_by: submittedBy }),
     }),
+
+  // ADR 0387 — tail the audit JSONL. `limit` is clamped
+  // server-side to [1, 1000].
+  auditTail: (limit = 100) =>
+    request<AuditTailResponse>(
+      `/api/analytics/v1/audit/tail?limit=${Math.max(1, Math.min(1000, limit))}`,
+    ),
 };

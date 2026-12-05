@@ -28,6 +28,16 @@ pub struct ServerState {
     /// `None` keeps the pre-0386 behaviour of serving
     /// only the analytical registry.
     pub wire_server: RwLock<Option<Arc<crate::wire::WireServer>>>,
+    /// ADR 0387 — optional path to the audit JSONL
+    /// (ADRs 0339 + 0345 → 0373 → 0384). When set, the
+    /// new `/api/analytics/v1/audit/tail?limit=N` route
+    /// reads + parses the last N lines and returns them
+    /// as JSON. Kept as a `PathBuf` (not a bound
+    /// `AuditLog` handle) so the handler re-reads from
+    /// disk on every scrape — the audit log is written
+    /// by the wire handler and rotated by operator
+    /// tooling; the HTTP endpoint is read-only.
+    pub audit_log_path: RwLock<Option<std::path::PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +74,7 @@ impl ServerState {
             api_tokens: TokenStore::new(),
             metrics: bradian_relational::metrics::MetricsRegistry::new(),
             wire_server: RwLock::new(None),
+            audit_log_path: RwLock::new(None),
         })
     }
 
@@ -73,5 +84,15 @@ impl ServerState {
     /// previously-installed server.
     pub fn attach_wire_server(&self, server: Arc<crate::wire::WireServer>) {
         *self.wire_server.write() = Some(server);
+    }
+
+    /// ADR 0387 — install the path to the audit JSONL
+    /// so `/api/analytics/v1/audit/tail` can read it.
+    /// The server doesn't take ownership — the writer
+    /// (the wire handler via an `AuditLog`) keeps its
+    /// own handle; the HTTP endpoint re-reads on every
+    /// request.
+    pub fn attach_audit_log_path(&self, path: std::path::PathBuf) {
+        *self.audit_log_path.write() = Some(path);
     }
 }
