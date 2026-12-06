@@ -2,6 +2,7 @@
 
 use bradian_relational::sql::{SqlEngine, SqlError, SqlResultSet};
 use bradian_relational::typed_table::Value;
+use bradian_relational::DataType;
 use tempfile::tempdir;
 
 fn command(engine: &SqlEngine, sql: &str, expected: u64) {
@@ -31,7 +32,8 @@ fn native_sql_create_insert_select_update_delete_and_restart() {
         assert_eq!(db.execute("SELECT customer,amount FROM billing.public.invoices WHERE id = 7;").unwrap(),
             SqlResultSet::Rows {
                 columns: vec!["customer".into(), "amount".into()],
-                rows: vec![vec![Value::String("Alice".into()), Value::Decimal(120075)]], column_types: Vec::new(),
+                rows: vec![vec![Value::String("Alice".into()), Value::Decimal(120075)]],
+                column_types: vec![DataType::Varchar { max_length: 50 }, DataType::Decimal { precision: 12, scale: 2 }],
             });
         command(&db, "UPDATE billing.public.invoices SET settled = true, note = 'paid' WHERE id=7;", 1);
         command(&db, "DELETE FROM billing.public.invoices WHERE id=8;", 1);
@@ -41,17 +43,22 @@ fn native_sql_create_insert_select_update_delete_and_restart() {
                 rows: vec![vec![
                     Value::Int64(7), Value::String("Alice".into()), Value::Decimal(120075),
                     Value::Boolean(true), Value::String("paid".into()),
-                ]], column_types: Vec::new(),
+                ]],
+                column_types: vec![
+                    DataType::Int64, DataType::Varchar { max_length: 50 },
+                    DataType::Decimal { precision: 12, scale: 2 }, DataType::Boolean, DataType::Text,
+                ],
             });
     }
     let reopened = SqlEngine::open(base.path()).unwrap();
     assert_eq!(reopened.execute("SELECT id, note FROM billing.public.invoices WHERE id=7").unwrap(),
         SqlResultSet::Rows {
             columns: vec!["id".into(), "note".into()],
-            rows: vec![vec![Value::Int64(7), Value::String("paid".into())]], column_types: Vec::new(),
+            rows: vec![vec![Value::Int64(7), Value::String("paid".into())]],
+            column_types: vec![DataType::Int64, DataType::Text],
         });
     assert_eq!(reopened.execute("SELECT id FROM billing.public.invoices WHERE id=8").unwrap(),
-        SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![], column_types: Vec::new() });
+        SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![], column_types: vec![DataType::Int64] });
     command(&reopened, "INSERT INTO billing.public.invoices (id,customer,amount,settled,note) VALUES (9,'Eve',0.00,false,NULL)", 1);
 }
 
@@ -81,7 +88,8 @@ fn rejected_sql_never_mutates_a_preexisting_row() {
     assert_eq!(db.execute("SELECT id,customer FROM billing.public.invoices WHERE id=1").unwrap(),
         SqlResultSet::Rows {
             columns: vec!["id".into(),"customer".into()],
-            rows: vec![vec![Value::Int64(1),Value::String("One".into())]], column_types: Vec::new(),
+            rows: vec![vec![Value::Int64(1),Value::String("One".into())]],
+            column_types: vec![DataType::Int64, DataType::Varchar { max_length: 50 }],
         });
 }
 
@@ -94,7 +102,8 @@ fn sql_literals_handle_escaped_quotes_nulls_boolean_and_negative_values() {
     assert_eq!(db.execute("SELECT customer,amount FROM billing.public.invoices WHERE id=-2;").unwrap(),
         SqlResultSet::Rows {
             columns: vec!["customer".into(),"amount".into()],
-            rows: vec![vec![Value::String("O'Reilly".into()),Value::Decimal(-1250)]], column_types: Vec::new(),
+            rows: vec![vec![Value::String("O'Reilly".into()),Value::Decimal(-1250)]],
+            column_types: vec![DataType::Varchar { max_length: 50 }, DataType::Decimal { precision: 12, scale: 2 }],
         });
     assert!(matches!(
         db.execute("INSERT INTO billing.public.invoices(id,customer,amount,settled,note) VALUES (9,'x',5.00,NULL,NULL)"),
@@ -136,13 +145,13 @@ fn composite_primary_key_predicate_uses_declared_key_order() {
     command(&db,"INSERT INTO operational.public.keys(tenant,code,payload) VALUES ('a','bc','first')",1);
     command(&db,"INSERT INTO operational.public.keys(tenant,code,payload) VALUES ('ab','c','second')",1);
     assert_eq!(db.execute("SELECT payload FROM operational.public.keys WHERE code='bc' AND tenant='a'").unwrap(),
-        SqlResultSet::Rows {columns:vec!["payload".into()],rows:vec![vec![Value::String("first".into())]], column_types: Vec::new()});
+        SqlResultSet::Rows {columns:vec!["payload".into()],rows:vec![vec![Value::String("first".into())]], column_types: vec![DataType::Text]});
     command(&db,"UPDATE operational.public.keys SET payload='updated' WHERE code='c' AND tenant='ab'",1);
     assert_eq!(db.execute("SELECT payload FROM operational.public.keys WHERE tenant='ab' AND code='c'").unwrap(),
-        SqlResultSet::Rows {columns:vec!["payload".into()],rows:vec![vec![Value::String("updated".into())]], column_types: Vec::new()});
+        SqlResultSet::Rows {columns:vec!["payload".into()],rows:vec![vec![Value::String("updated".into())]], column_types: vec![DataType::Text]});
     command(&db,"DELETE FROM operational.public.keys WHERE code='bc' AND tenant='a'",1);
     assert_eq!(db.execute("SELECT * FROM operational.public.keys").unwrap(),
-        SqlResultSet::Rows {columns:vec!["tenant".into(),"code".into(),"payload".into()],rows:vec![vec![Value::String("ab".into()),Value::String("c".into()),Value::String("updated".into())]], column_types: Vec::new()});
+        SqlResultSet::Rows {columns:vec!["tenant".into(),"code".into(),"payload".into()],rows:vec![vec![Value::String("ab".into()),Value::String("c".into()),Value::String("updated".into())]], column_types: vec![DataType::Varchar { max_length: 20 }, DataType::Varchar { max_length: 20 }, DataType::Text]});
 }
 
 #[test]
@@ -152,7 +161,7 @@ fn sql_insert_column_order_can_differ_from_schema_order() {
     setup(&db);
     command(&db,"INSERT INTO billing.public.invoices(note,settled,amount,customer,id) VALUES (NULL,false,2.35,'Reverse',42)",1);
     assert_eq!(db.execute("SELECT id,customer,amount FROM billing.public.invoices WHERE id=42").unwrap(),
-        SqlResultSet::Rows {columns:vec!["id".into(),"customer".into(),"amount".into()],rows:vec![vec![Value::Int64(42),Value::String("Reverse".into()),Value::Decimal(235)]], column_types: Vec::new()});
+        SqlResultSet::Rows {columns:vec!["id".into(),"customer".into(),"amount".into()],rows:vec![vec![Value::Int64(42),Value::String("Reverse".into()),Value::Decimal(235)]], column_types: vec![DataType::Int64, DataType::Varchar { max_length: 50 }, DataType::Decimal { precision: 12, scale: 2 }]});
 }
 
 
@@ -184,7 +193,8 @@ fn typed_sql_table_transaction_commits_multiple_rows_as_one_wal_record() {
             rows: vec![
                 vec![Value::Int64(11), Value::String("Alice".into())],
                 vec![Value::Int64(12), Value::String("Bob".into())],
-            ], column_types: Vec::new(),
+            ],
+            column_types: vec![DataType::Int64, DataType::Varchar { max_length: 50 }],
         });
     }
     let reopened = SqlEngine::open(root.path()).unwrap();
@@ -192,7 +202,8 @@ fn typed_sql_table_transaction_commits_multiple_rows_as_one_wal_record() {
         "SELECT customer FROM billing.public.invoices WHERE id=12"
     ).unwrap(), SqlResultSet::Rows {
         columns: vec!["customer".into()],
-        rows: vec![vec![Value::String("Bob".into())]], column_types: Vec::new(),
+        rows: vec![vec![Value::String("Bob".into())]],
+        column_types: vec![DataType::Varchar { max_length: 50 }],
     });
 }
 
@@ -212,7 +223,7 @@ fn typed_sql_transaction_closure_error_aborts_all_changes() {
     assert!(matches!(result, Err(SqlError::Unsupported(_))));
     assert_eq!(engine.execute(
         "SELECT id FROM billing.public.invoices WHERE id=30"
-    ).unwrap(), SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![], column_types: Vec::new() });
+    ).unwrap(), SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![], column_types: vec![DataType::Int64] });
 }
 
 #[test]
@@ -247,7 +258,8 @@ fn scoped_begin_commit_stages_sql_until_one_durable_wal_commit() {
                     rows: vec![
                         vec![Value::Int64(11), Value::String("Alice".into())],
                         vec![Value::Int64(12), Value::String("Bob".into())],
-                    ], column_types: Vec::new(),
+                    ],
+                    column_types: vec![DataType::Int64, DataType::Varchar { max_length: 50 }],
                 },
             );
             session.execute("UPDATE billing.public.invoices SET amount=12.50 WHERE id=11")?;
@@ -261,14 +273,16 @@ fn scoped_begin_commit_stages_sql_until_one_durable_wal_commit() {
         assert_eq!(engine.execute("SELECT id,amount FROM billing.public.invoices").unwrap(),
             SqlResultSet::Rows {
                 columns: vec!["id".into(), "amount".into()],
-                rows: vec![vec![Value::Int64(11), Value::Decimal(1250)]], column_types: Vec::new(),
+                rows: vec![vec![Value::Int64(11), Value::Decimal(1250)]],
+                column_types: vec![DataType::Int64, DataType::Decimal { precision: 12, scale: 2 }],
             });
     }
     let reopened = SqlEngine::open(base.path()).unwrap();
     assert_eq!(reopened.execute("SELECT customer FROM billing.public.invoices WHERE id=11").unwrap(),
         SqlResultSet::Rows {
             columns: vec!["customer".into()],
-            rows: vec![vec![Value::String("Alice".into())]], column_types: Vec::new(),
+            rows: vec![vec![Value::String("Alice".into())]],
+            column_types: vec![DataType::Varchar { max_length: 50 }],
         });
 }
 
@@ -286,7 +300,7 @@ fn scoped_sql_rollback_and_implicit_abort_do_not_publish_rows() {
         Ok(()) // drop open session, implicit rollback
     }).unwrap();
     assert_eq!(engine.execute("SELECT * FROM billing.public.invoices").unwrap(),
-        SqlResultSet::Rows { columns: vec!["id".into(),"customer".into(),"amount".into(),"settled".into(),"note".into()], rows: vec![], column_types: Vec::new() });
+        SqlResultSet::Rows { columns: vec!["id".into(),"customer".into(),"amount".into(),"settled".into(),"note".into()], rows: vec![], column_types: vec![DataType::Int64, DataType::Varchar { max_length: 50 }, DataType::Decimal { precision: 12, scale: 2 }, DataType::Boolean, DataType::Text] });
 }
 
 #[test]
@@ -306,7 +320,7 @@ fn scoped_sql_statement_error_aborts_all_prior_staged_changes() {
         Ok(())
     }).unwrap();
     assert_eq!(engine.execute("SELECT id FROM billing.public.invoices").unwrap(),
-        SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![vec![Value::Int64(3)]], column_types: Vec::new() });
+        SqlResultSet::Rows { columns: vec!["id".into()], rows: vec![vec![Value::Int64(3)]], column_types: vec![DataType::Int64] });
 }
 
 #[test]

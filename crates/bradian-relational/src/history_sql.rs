@@ -766,7 +766,20 @@ impl<'a> HistorySqlSession<'a> {
                 let mut columns = vec!["column_name".into(), "data_type".into(),
                     "nullable".into(), "schema_registered_lsn".into()];
                 if defaults { columns.extend(["has_default".into(), "column_default".into()]); }
-                Ok(SqlResultSet::Rows { columns, rows, column_types: Vec::new() })
+                // ADR 0347 — column_types shadows the DESCRIBE projection shape.
+                // `column_default` renders typed default values as JSON text when
+                // present; NULL otherwise. Advertising DataType::Text keeps the
+                // column_types length aligned with the projected columns.
+                let mut column_types = vec![
+                    crate::DataType::Text,
+                    crate::DataType::Text,
+                    crate::DataType::Boolean,
+                    crate::DataType::Text,
+                ];
+                if defaults {
+                    column_types.extend([crate::DataType::Boolean, crate::DataType::Text]);
+                }
+                Ok(SqlResultSet::Rows { columns, rows, column_types })
             }
             "insert" | "select" | "update" | "delete" => {
                 // Resolve and parse before applying any change. On any error,
