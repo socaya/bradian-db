@@ -1,8 +1,13 @@
 //! ADR 0205 — OR / DNF combinators in JSON-path WHERE.
+//! ADR 0389 — ADR 0205's "PK-after-OR rejected" rule was
+//! superseded by ADRs 0240 (full boolean WHERE tree) and
+//! 0245 (bare PK `=` dispatches to the tree parser). The
+//! final test in this file now asserts the disjoint-union
+//! semantics the newer grammar delivers.
 
 use bradian_relational::domain_sql::DomainSqlEngine;
 use bradian_relational::mvcc_sql::MvccSqlEngine;
-use bradian_relational::sql::{SqlEngine, SqlError, SqlResultSet};
+use bradian_relational::sql::{SqlEngine, SqlResultSet};
 use bradian_relational::typed_table::Value;
 use tempfile::tempdir;
 
@@ -125,13 +130,36 @@ fn or_on_delete_applies_to_union() {
 }
 
 #[test]
-fn or_followed_by_pk_rejected() {
+fn or_followed_by_pk_matches_disjoint_union() {
+    // ADR 0389 — ADR 0205 rejected `JSON-path OR
+    // PK-equality` because its DNF grammar had no slot
+    // for a bare-column atom. ADR 0240 moved WHERE to a
+    // full boolean tree and ADR 0245 routed bare-column
+    // `=` on PK columns through the tree parser, so this
+    // form is now a well-formed expression. Assert the
+    // disjoint union: rows where status=open (1, 2, 4)
+    // ∪ rows where id=1 (1) = {1, 2, 4}, dedup'd.
     let dir = tempdir().unwrap();
     let db = seed(dir.path());
-    let err = db.execute(
+    let got = ids(db.execute(
         "SELECT id FROM t.public.docs WHERE body ->> 'status' = 'open' OR id = 1"
-    ).unwrap_err();
-    assert!(matches!(err, SqlError::Unsupported(_)));
+    ).unwrap());
+    assert_eq!(got, vec![1, 2, 4]);
+}
+
+#[test]
+fn or_followed_by_pk_dedups_overlapping_matches() {
+    // ADR 0389 — Row 3 has status=closed, id=3; so the
+    // left branch picks {1, 2, 4} and the right branch
+    // picks {3}. No row matches both branches here;
+    // this complements the dedup case in
+    // `or_does_not_duplicate_rows` above.
+    let dir = tempdir().unwrap();
+    let db = seed(dir.path());
+    let got = ids(db.execute(
+        "SELECT id FROM t.public.docs WHERE body ->> 'status' = 'open' OR id = 3"
+    ).unwrap());
+    assert_eq!(got, vec![1, 2, 3, 4]);
 }
 
 #[test]

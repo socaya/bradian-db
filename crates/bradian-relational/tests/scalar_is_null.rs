@@ -91,17 +91,19 @@ fn bare_column_is_null_in_or_chain() {
 }
 
 #[test]
-fn bare_column_other_matchers_still_rejected() {
+fn bare_column_like_matches_text_prefix() {
+    // ADR 0389 — ADR 0244's "LIKE on a bare column is
+    // rejected" guardrail was superseded by ADR 0246,
+    // which dispatches bare-column LIKE / ILIKE / IN /
+    // BETWEEN through the tree parser. Row 1 has
+    // note='alpha' which matches `LIKE 'a%'`. NULL rows
+    // (2, 4) and non-matching rows (3='beta') are excluded.
     let dir = tempdir().unwrap();
     let db = seed(dir.path());
-    // LIKE on a bare column is not yet supported — still require JSON path.
-    let err = db.execute(
+    let got = ids(db.execute(
         "SELECT id FROM t.public.items WHERE note LIKE 'a%'"
-    ).unwrap_err();
-    // Either the dispatcher stays on the PK path and complains
-    // about a missing `=`, or the tree parser reports an
-    // Unsupported matcher — both are correct rejections.
-    assert!(matches!(err, SqlError::Unsupported(_) | SqlError::Syntax(_)), "got {err:?}");
+    ).unwrap());
+    assert_eq!(got, vec![1]);
 }
 
 #[test]
