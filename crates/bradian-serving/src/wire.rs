@@ -379,6 +379,16 @@ pub struct WireServer {
     /// authenticated statement writes a
     /// `bradian_security::AuditEntry` record.
     audit: Option<Arc<bradian_security::AuditLog>>,
+    /// ADR 0390 — optional per-row hook propagated to the
+    /// `ScanControl` used by each Execute. Enables
+    /// deterministic end-to-end cancellation + deadline
+    /// integration tests: the hook can sleep per row,
+    /// slowing a SELECT to a known cadence so a short
+    /// client-attached deadline reliably fires. Gated
+    /// by the `cancellation-test-hooks` feature;
+    /// production builds don't carry the field.
+    #[cfg(feature = "cancellation-test-hooks")]
+    row_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     /// ADR 0346 + 0359 + 0368 — per-session registry.
     /// Each entry carries the cancel handle (ADR 0359),
     /// the authenticated principal id, and the UNIX-
@@ -724,7 +734,25 @@ impl WireServer {
             counters: Arc::new(ServerCounters::default()),
             per_principal: Arc::new(parking_lot::Mutex::new(
                 PrincipalRegistry::with_cap(1024))),
+            #[cfg(feature = "cancellation-test-hooks")]
+            row_hook: None,
         }
+    }
+
+    /// ADR 0390 — install a per-row hook propagated to
+    /// the `ScanControl` of every subsequent Execute. The
+    /// hook runs at the top of each row's metering and
+    /// is the standard pattern for deterministic wire-
+    /// level cancellation + deadline tests (e.g. sleep
+    /// 1ms per row so a 5ms client deadline reliably
+    /// fires mid-scan). Gated by the
+    /// `cancellation-test-hooks` feature.
+    #[cfg(feature = "cancellation-test-hooks")]
+    pub fn with_row_hook<F>(mut self, hook: F) -> Self
+    where F: Fn(usize) + Send + Sync + 'static,
+    {
+        self.row_hook = Some(Arc::new(hook));
+        self
     }
 
     /// ADR 0380 — set the maximum number of principal
@@ -1408,8 +1436,20 @@ impl WireServer {
                         // (or admin cancel_session) aborts
                         // the scan MID-row, not just
                         // between statements.
-                        let control = bradian_relational::runtime_limits::ScanControl
+                        #[cfg_attr(not(feature = "cancellation-test-hooks"), allow(unused_mut))]
+                        let mut control = bradian_relational::runtime_limits::ScanControl
                             ::with_shared_cancel(cancel_flag.clone());
+                        // ADR 0390 — if a row hook was
+                        // installed via
+                        // `WireServer::with_row_hook`, wire
+                        // it into this Execute's
+                        // ScanControl. Production builds
+                        // compile out this branch entirely.
+                        #[cfg(feature = "cancellation-test-hooks")]
+                        if let Some(hook) = &self.row_hook {
+                            let h = Arc::clone(hook);
+                            control.install_row_hook(move |idx| h(idx));
+                        }
                         match self.engine.execute_with_control(&sql, &control) {
                         Ok(SqlResultSet::Rows { columns, rows, column_types: engine_types }) => {
                             // ADR 0338 — typed wire row:

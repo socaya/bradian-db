@@ -36,6 +36,14 @@ rustls-pemfile = { workspace = true }
 # ADR 0330 — TLS-wrapped wire protocol.
 tokio-rustls = { workspace = true }
 
+[features]
+# ADR 0390 — propagate bradian-relational's deterministic
+# mid-scan cancellation hook to the wire layer. Lets wire
+# integration tests slow scans to a known cadence so a
+# short client deadline reliably fires end-to-end. Not
+# enabled in production builds.
+cancellation-test-hooks = ["bradian-relational/cancellation-test-hooks"]
+
 [dev-dependencies]
 tempfile     = { workspace = true }
 tokio        = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
