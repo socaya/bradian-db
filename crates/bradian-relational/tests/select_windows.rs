@@ -215,14 +215,32 @@ fn ordering_and_page_results_survive_checkpoint_and_verified_restore() {
 }
 
 #[test]
-fn older_sql_profile_rejects_query_windows_without_changing_rows() {
+fn base_sql_profile_accepts_order_by_limit_offset() {
+    // ADR 0389 (pattern) — this test was a Gate-1
+    // guardrail that asserted the BASE `SqlEngine`
+    // rejected ORDER BY / LIMIT / OFFSET, scoped only
+    // to `HistorySqlEngine`. ADR 0212 (ORDER BY on the
+    // base engine) and later LIMIT/OFFSET admissions
+    // superseded that restriction. Refresh to assert
+    // the now-correct behaviour so the test continues
+    // to pin something meaningful.
     let dir = tempfile::tempdir().unwrap();
     let db = SqlEngine::open(dir.path()).unwrap();
     for sql in ["CREATE DATABASE test", "CREATE SCHEMA test.public",
         "CREATE TABLE test.public.items (id BIGINT NOT NULL, PRIMARY KEY(id))",
-        "INSERT INTO test.public.items(id) VALUES(1)"] { db.execute(sql).unwrap(); }
-    for suffix in ["ORDER BY id", "LIMIT 1", "OFFSET 1"] {
-        assert!(db.execute(&format!("SELECT id FROM test.public.items {suffix}")).is_err());
-    }
-    assert!(matches!(db.execute("SELECT id FROM test.public.items").unwrap(), SqlResultSet::Rows { rows, .. } if ids(rows.clone()) == vec![1]));
+        "INSERT INTO test.public.items(id) VALUES(1)",
+        "INSERT INTO test.public.items(id) VALUES(2)",
+        "INSERT INTO test.public.items(id) VALUES(3)"] { db.execute(sql).unwrap(); }
+    // ORDER BY: all three rows in ascending key order.
+    let got = db.execute("SELECT id FROM test.public.items ORDER BY id").unwrap();
+    assert!(matches!(&got, SqlResultSet::Rows { rows, .. } if ids(rows.clone()) == vec![1, 2, 3]),
+        "ORDER BY returned {got:?}");
+    // LIMIT: first two rows in key order.
+    let got = db.execute("SELECT id FROM test.public.items ORDER BY id LIMIT 2").unwrap();
+    assert!(matches!(&got, SqlResultSet::Rows { rows, .. } if ids(rows.clone()) == vec![1, 2]),
+        "LIMIT returned {got:?}");
+    // OFFSET: skip the first key-ordered row.
+    let got = db.execute("SELECT id FROM test.public.items ORDER BY id OFFSET 1").unwrap();
+    assert!(matches!(&got, SqlResultSet::Rows { rows, .. } if ids(rows.clone()) == vec![2, 3]),
+        "OFFSET returned {got:?}");
 }
