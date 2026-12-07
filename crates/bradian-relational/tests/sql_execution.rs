@@ -68,6 +68,14 @@ fn rejected_sql_never_mutates_a_preexisting_row() {
     let db = SqlEngine::open(base.path()).unwrap();
     setup(&db);
     command(&db, "INSERT INTO billing.public.invoices(id,customer,amount,settled,note) VALUES(1,'One',10.00,false,NULL)", 1);
+    // ADRs 0240/0245 made bare-column `=` on non-PK
+    // columns and PK `OR PK` legitimate WHERE forms,
+    // so three earlier guardrails (non-PK UPDATE WHERE,
+    // non-PK SELECT WHERE, `id=1 OR id=2`) have been
+    // dropped from the "wrong" list. What remains are
+    // statements that are STILL rejected end-to-end
+    // and should never silently become acceptable
+    // without a deliberate ADR behind it.
     let wrong = [
         "INSERT INTO billing.public.invoices (id,customer,amount,settled,note) VALUES (1,'Duplicate',2.00,false,NULL)",
         "INSERT INTO billing.public.invoices (id,customer,amount,settled,note) VALUES (2,'Missing',2.001,false,NULL)",
@@ -75,12 +83,9 @@ fn rejected_sql_never_mutates_a_preexisting_row() {
         "INSERT INTO billing.public.invoices(id,id,amount,settled,note) VALUES (2,2,3.00,false,NULL)",
         "UPDATE billing.public.invoices SET id = 2 WHERE id = 1",
         "DELETE FROM billing.public.invoices",
-        "UPDATE billing.public.invoices SET settled = false WHERE customer='One'",
-        "SELECT id FROM billing.public.invoices WHERE settled = true",
         "SELECT id FROM billing.public.invoices; DELETE FROM billing.public.invoices WHERE id=1;",
         "SELECT no_such_column FROM billing.public.invoices",
         "CREATE TABLE billing.public.invalid (id BIGINT NOT NULL)",
-        "SELECT * FROM billing.public.invoices WHERE id = 1 OR id=2",
     ];
     for sql in wrong {
         assert!(db.execute(sql).is_err(), "unsafe statement accepted: {sql}");

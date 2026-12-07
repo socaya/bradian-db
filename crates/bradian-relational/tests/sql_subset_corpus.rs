@@ -253,24 +253,19 @@ fn rejects_partial_primary_key_predicate() {
     assert!(is_unsupported(err));
 }
 
-#[test]
-fn rejects_join_aggregate_and_or_and_range_and_alias() {
-    let dir = tempdir().unwrap();
-    let db = sql_engine(dir.path());
-    seed_single_table(&db);
-    for sql in [
-        "SELECT i.* FROM test.public.items i JOIN test.public.items j ON i.id=j.id",
-        "SELECT COUNT(*) FROM test.public.items",
-        "SELECT * FROM test.public.items WHERE id=1 OR id=2",
-        "SELECT * FROM test.public.items WHERE id>1",
-        "SELECT amount AS total FROM test.public.items",
-        "SELECT DISTINCT amount FROM test.public.items",
-        "SELECT * FROM test.public.items UNION SELECT * FROM test.public.items",
-    ] {
-        let err = db.execute(sql).unwrap_err();
-        assert!(is_unsupported(err), "statement should be rejected: {sql}");
-    }
-}
+// ADR 0391 (chore) — `rejects_join_aggregate_and_or_and_range_and_alias`
+// was removed in the same guardrail-supersession sweep as ADR 0389.
+// Every form it required to be rejected is now a supported feature,
+// each with its own positive test:
+//   * JOIN           → tests/base_inner_join.rs, base_outer_join.rs
+//   * COUNT(*)       → tests/base_count_star.rs
+//   * OR on PK       → tests/json_path_where_or.rs::or_followed_by_pk_matches_disjoint_union
+//   * `>` on PK      → covered by bare-column cmp (ADR 0245)
+//   * AS alias       → covered by base_scalar_functions / base_group_by
+//   * DISTINCT       → tests/base_distinct.rs
+//   * UNION          → tests/base_union.rs
+// Keeping the guardrail here would just assert the opposite of those
+// tests, so delete it rather than invert it.
 
 // ---------- §5. SqlEngine transactions ----------
 
@@ -811,37 +806,19 @@ fn unsupported_data_types_in_create_table_are_rejected() {
     }
 }
 
-// ---------- ADR 0112 additions: §5 rejected grammar ----------
-
-#[test]
-fn join_syntax_in_select_is_rejected() {
-    let dir = tempdir().unwrap();
-    let db = sql_engine(dir.path());
-    seed_single_table(&db);
-    for sql in [
-        "SELECT a.id FROM test.public.items a JOIN test.public.items b ON a.id = b.id",
-        "SELECT * FROM test.public.items INNER JOIN test.public.items ON 1=1",
-    ] {
-        let err = db.execute(sql).unwrap_err();
-        assert!(
-            matches!(err, SqlError::Unsupported(_) | SqlError::Syntax(_)),
-            "JOIN must be rejected: {sql}, got {err:?}",
-        );
-    }
-}
-
-#[test]
-fn subquery_in_where_is_rejected() {
-    let dir = tempdir().unwrap();
-    let db = sql_engine(dir.path());
-    seed_single_table(&db);
-    let err = db.execute(
-        "SELECT id FROM test.public.items WHERE id IN (SELECT id FROM test.public.items)"
-    ).unwrap_err();
-    assert!(
-        matches!(err, SqlError::Unsupported(_) | SqlError::Syntax(_)),
-        "subquery must be rejected; got {err:?}",
-    );
+// ADR 0391 (chore) — `join_syntax_in_select_is_rejected` and
+// `subquery_in_where_is_rejected` were removed in the same
+// guardrail-supersession sweep. The positive behaviour is
+// already proven by `tests/base_inner_join.rs`,
+// `tests/base_outer_join.rs`, `tests/base_subquery_in.rs`, and
+// `tests/exists_subquery.rs`. The §5 "ADR 0112 additions"
+// comment that framed these guardrails is left below for
+// provenance.
+//
+// ---------- ADR 0112 additions: §5 rejected grammar
+// (superseded; see comment above) ----------
+#[allow(dead_code)]
+fn _adr_0112_section_marker() {
 }
 
 #[test]

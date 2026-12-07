@@ -42,8 +42,10 @@ fn is_zero(n: &u64) -> bool { *n == 0 }
 /// an Execute reply. Shape mirrors `BytesByType`
 /// exactly so operators can pair the two:
 ///
-///     mean_bytes_per_cell = bytes_by_type.int64
-///                         / cells_by_type.int64
+/// ```text
+/// mean_bytes_per_cell = bytes_by_type.int64
+///                     / cells_by_type.int64
+/// ```
 ///
 /// Zero-valued buckets omitted via the shared
 /// `is_zero` helper.
