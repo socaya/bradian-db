@@ -43,6 +43,14 @@ tokio-rustls = { workspace = true }
 # short client deadline reliably fires end-to-end. Not
 # enabled in production builds.
 cancellation-test-hooks = ["bradian-relational/cancellation-test-hooks"]
+# ADR 0391 — expose a plaintext `serve_one_as(principal)`
+# test helper so integration tests can drive multiple
+# concurrent sessions with distinct authenticated
+# identities without wiring a full mTLS fixture. Not
+# enabled in production builds; the method bypasses
+# TLS/mTLS identity verification and is only sound
+# inside a controlled test environment.
+test-helpers = []
 
 [dev-dependencies]
 tempfile     = { workspace = true }

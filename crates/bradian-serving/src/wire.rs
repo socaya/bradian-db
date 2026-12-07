@@ -1137,6 +1137,23 @@ impl WireServer {
         self.handle_connection(stream).await
     }
 
+    /// ADR 0391 — accept one plaintext connection and
+    /// tag every audit entry and session-registry
+    /// record with `principal`. **Test-only**: bypasses
+    /// TLS/mTLS identity verification and is gated by
+    /// the `test-helpers` cargo feature, which is NOT
+    /// enabled in production builds. Exists so
+    /// integration tests can drive multi-principal
+    /// scenarios without standing up a full mTLS
+    /// fixture.
+    #[cfg(feature = "test-helpers")]
+    pub async fn serve_one_as(
+        &self, listener: &TcpListener, principal: String,
+    ) -> WireResult<()> {
+        let (stream, _addr) = listener.accept().await?;
+        self.handle_connection_with_authz(stream, Some(principal), |_| true).await
+    }
+
     /// ADR 0330 — accept one TCP connection, wrap it in
     /// a rustls TlsStream via the supplied acceptor, then
     /// dispatch through the same handler as `serve_one`.
