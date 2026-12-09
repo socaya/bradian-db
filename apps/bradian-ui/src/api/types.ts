@@ -200,7 +200,12 @@ export interface AuditTailResponse {
   /// returned window, or absent when empty. Pass
   /// back as `before_ms` to load older entries.
   oldest_ms?: number;
-  /// ADR 0396 — true if the bounded window evicted
-  /// older entries (more pages available).
+  /// ADR 0397 — largest timestamp_ms in the
+  /// returned window, or absent when empty. Pass
+  /// back as `after_ms` to load newer entries.
+  newest_ms?: number;
+  /// ADR 0396 + 0397 — true if the bounded window
+  /// dropped matching entries at either end
+  /// (there's more available beyond the window).
   has_more: boolean;
 }

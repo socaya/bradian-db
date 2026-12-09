@@ -104,6 +104,9 @@ export const api = {
   // ADR 0396 — `before_ms` is the backward cursor;
   // pass the previous response's `oldest_ms` to load
   // older entries.
+  // ADR 0397 — `after_ms` is the forward cursor;
+  // pass the previous response's `newest_ms` to
+  // load newer entries.
   auditTail: (
     limit = 100,
     filters: {
@@ -111,6 +114,7 @@ export const api = {
       action?: string;
       since_ms?: number;
       before_ms?: number;
+      after_ms?: number;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -119,6 +123,7 @@ export const api = {
     if (filters.action) params.set('action', filters.action);
     if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
     if (filters.before_ms !== undefined) params.set('before_ms', String(filters.before_ms));
+    if (filters.after_ms !== undefined) params.set('after_ms', String(filters.after_ms));
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

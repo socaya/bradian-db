@@ -462,3 +462,135 @@ async fn audit_tail_before_ms_combines_with_principal_filter() {
         "expected pre-100 alice entries only");
     assert_eq!(v["has_more"].as_bool(), Some(false));
 }
+
+// ---------- ADR 0397: forward cursor (after_ms) ----------
+
+#[tokio::test]
+async fn audit_tail_after_ms_keeps_first_matching_entries_newest_last() {
+    // 10 entries; after_ms=3 → entries 4..=10,
+    // limit=3 → first three of those (ts 4, 5, 6),
+    // newest_ms=6, has_more=true because 7..=10 were
+    // dropped at the tail.
+    let state = make_state();
+    let entries: Vec<_> = (1..=10).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=3&after_ms=3")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![4, 5, 6]);
+    assert_eq!(v["oldest_ms"].as_i64(), Some(4));
+    assert_eq!(v["newest_ms"].as_i64(), Some(6));
+    assert_eq!(v["has_more"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn audit_tail_after_ms_pages_forward_without_duplicates() {
+    // Seed 10 entries; after_ms chain:
+    // (none, newest_ms=10)      — tail returns 1..=10 trimmed, or paginate forward:
+    // after_ms=0 limit=3  → 1,2,3 (newest=3)
+    // after_ms=3 limit=3  → 4,5,6 (newest=6)
+    // after_ms=6 limit=3  → 7,8,9 (newest=9)
+    // after_ms=9 limit=3  → 10    (newest=10, has_more=false)
+    let state = make_state();
+    let entries: Vec<_> = (1..=10).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let fetch = |app: axum::Router, cursor: i64| async move {
+        let response = app.oneshot(
+            Request::builder()
+                .uri(format!("/api/analytics/v1/audit/tail?limit=3&after_ms={cursor}"))
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .body(axum::body::Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    };
+
+    let p1 = fetch(app.clone(), 0).await;
+    let ts: Vec<i64> = p1["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2, 3]);
+    assert_eq!(p1["newest_ms"].as_i64(), Some(3));
+    assert_eq!(p1["has_more"].as_bool(), Some(true));
+
+    let p2 = fetch(app.clone(), 3).await;
+    let ts: Vec<i64> = p2["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![4, 5, 6]);
+    assert_eq!(p2["newest_ms"].as_i64(), Some(6));
+    assert_eq!(p2["has_more"].as_bool(), Some(true));
+
+    let p3 = fetch(app.clone(), 6).await;
+    let ts: Vec<i64> = p3["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![7, 8, 9]);
+    assert_eq!(p3["newest_ms"].as_i64(), Some(9));
+    assert_eq!(p3["has_more"].as_bool(), Some(true));
+
+    let p4 = fetch(app, 9).await;
+    let ts: Vec<i64> = p4["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![10]);
+    assert_eq!(p4["newest_ms"].as_i64(), Some(10));
+    assert_eq!(p4["has_more"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn audit_tail_after_and_before_together_form_a_bounded_range() {
+    // Seed 20 entries. after_ms=5 AND before_ms=15
+    // → entries 6..=14 (strict-less-than, strict-
+    // greater-than). limit=20 → all 9.
+    let state = make_state();
+    let entries: Vec<_> = (1..=20).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=20&after_ms=5&before_ms=15")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, (6..=14).collect::<Vec<i64>>());
+    assert_eq!(v["has_more"].as_bool(), Some(false));
+    assert_eq!(v["oldest_ms"].as_i64(), Some(6));
+    assert_eq!(v["newest_ms"].as_i64(), Some(14));
+}
+
+#[tokio::test]
+async fn audit_tail_default_response_carries_newest_ms() {
+    // No cursor at all. Newest_ms should be the
+    // largest timestamp returned.
+    let state = make_state();
+    let entries: Vec<_> = (1..=5).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["newest_ms"].as_i64(), Some(5));
+    assert_eq!(v["oldest_ms"].as_i64(), Some(1));
+    assert_eq!(v["has_more"].as_bool(), Some(false));
+}
