@@ -118,6 +118,14 @@ pub struct AuditTailParams {
     /// ADR 0388 — keep only entries whose
     /// `timestamp_ms >= since_ms`.
     pub since_ms: Option<i64>,
+    /// ADR 0396 — backward cursor for "load older".
+    /// Keep only entries whose `timestamp_ms <
+    /// before_ms` (strictly less than, so the cursor
+    /// can be the oldest `timestamp_ms` of the
+    /// previous page without duplicating a boundary
+    /// row). Combines with `since_ms` as an AND, same
+    /// as the other filters.
+    pub before_ms: Option<i64>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -129,6 +137,20 @@ pub struct AuditTailParams {
 pub struct AuditTailResponse {
     pub entries: Vec<bradian_security::AuditEntry>,
     pub parse_errors: usize,
+    /// ADR 0396 — smallest `timestamp_ms` in the
+    /// returned window, when non-empty. The client
+    /// passes this back as `before_ms` on the next
+    /// "load older" request. `None` on an empty
+    /// window (end-of-history under the current
+    /// filter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_ms: Option<i64>,
+    /// ADR 0396 — whether a strictly-older entry
+    /// was dropped at the head of the bounded window.
+    /// `true` means "there may be more"; `false`
+    /// means "no older entry matched the current
+    /// filter" and a client can stop paginating.
+    pub has_more: bool,
 }
 
 async fn audit_tail(
@@ -140,6 +162,7 @@ async fn audit_tail(
     let Some(path) = path else {
         return Ok(Json(AuditTailResponse {
             entries: Vec::new(), parse_errors: 0,
+            oldest_ms: None, has_more: false,
         }));
     };
     // ADR 0388 — fold filters into a single predicate
@@ -148,6 +171,7 @@ async fn audit_tail(
         principal: params.principal,
         action:    params.action,
         since_ms:  params.since_ms,
+        before_ms: params.before_ms,
     };
     tokio::task::spawn_blocking(move || tail_audit(&path, limit, &filters))
         .await
@@ -172,6 +196,7 @@ struct AuditTailFilters {
     principal: Option<String>,
     action:    Option<String>,
     since_ms:  Option<i64>,
+    before_ms: Option<i64>,
 }
 
 impl AuditTailFilters {
@@ -184,6 +209,9 @@ impl AuditTailFilters {
         }
         if let Some(t) = self.since_ms {
             if entry.timestamp_ms < t { return false; }
+        }
+        if let Some(t) = self.before_ms {
+            if entry.timestamp_ms >= t { return false; }
         }
         true
     }
@@ -204,13 +232,23 @@ fn tail_audit(
     use std::io::{BufRead, BufReader};
     use std::collections::VecDeque;
     if !path.exists() {
-        return Ok(AuditTailResponse { entries: Vec::new(), parse_errors: 0 });
+        return Ok(AuditTailResponse {
+            entries: Vec::new(), parse_errors: 0,
+            oldest_ms: None, has_more: false,
+        });
     }
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut window: VecDeque<bradian_security::AuditEntry> =
         VecDeque::with_capacity(limit);
     let mut parse_errors = 0usize;
+    // ADR 0396 — `has_more` fires the first time the
+    // bounded VecDeque evicts an entry (because an
+    // older entry was dropped at the head to make
+    // room for a newer one past the limit). On the
+    // first page of a "load older" chain this is
+    // true; on the final page it's false.
+    let mut has_more = false;
     for line in reader.lines() {
         let line = line?;
         if line.is_empty() { continue; }
@@ -219,10 +257,19 @@ fn tail_audit(
             Err(_) => { parse_errors += 1; continue; }
         };
         if !filters.matches(&entry) { continue; }
-        if window.len() == limit { window.pop_front(); }
+        if window.len() == limit {
+            window.pop_front();
+            has_more = true;
+        }
         window.push_back(entry);
     }
-    Ok(AuditTailResponse { entries: window.into(), parse_errors })
+    let oldest_ms = window.front().map(|e| e.timestamp_ms);
+    Ok(AuditTailResponse {
+        entries: window.into(),
+        parse_errors,
+        oldest_ms,
+        has_more,
+    })
 }
 
 // ---------- ADR 0393: HTTP SQL bridge ----------

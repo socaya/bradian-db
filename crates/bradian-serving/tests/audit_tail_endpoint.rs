@@ -326,3 +326,139 @@ async fn audit_tail_limit_applies_after_filtering() {
     assert_eq!(entries[2]["timestamp_ms"].as_i64(), Some(10));
 }
 
+
+
+// ---------- ADR 0396: cursor pagination ----------
+
+#[tokio::test]
+async fn audit_tail_response_carries_oldest_ms_and_has_more() {
+    // 10 entries; limit=3 must return the trailing
+    // three (ts=8, 9, 10) with oldest_ms=8 and
+    // has_more=true.
+    let state = make_state();
+    let entries: Vec<_> = (1..=10).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=3")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["oldest_ms"].as_i64(), Some(8));
+    assert_eq!(v["has_more"].as_bool(), Some(true));
+    let items = v["entries"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["timestamp_ms"].as_i64(), Some(8));
+    assert_eq!(items[2]["timestamp_ms"].as_i64(), Some(10));
+}
+
+#[tokio::test]
+async fn audit_tail_before_ms_pages_backwards_without_duplicates() {
+    // Seed 10 entries. First page limit=3 → ts 8,9,10.
+    // Pass before_ms=8 → ts 5,6,7. Pass before_ms=5
+    // → ts 2,3,4. Pass before_ms=2 → ts 1 (one entry,
+    // has_more=false).
+    let state = make_state();
+    let entries: Vec<_> = (1..=10).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let fetch = |app: axum::Router, cursor: Option<i64>| async move {
+        let uri = match cursor {
+            Some(c) => format!("/api/analytics/v1/audit/tail?limit=3&before_ms={c}"),
+            None    => "/api/analytics/v1/audit/tail?limit=3".to_string(),
+        };
+        let response = app.oneshot(
+            Request::builder().uri(uri)
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .body(axum::body::Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        v
+    };
+
+    let page1 = fetch(app.clone(), None).await;
+    let ts1: Vec<i64> = page1["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, vec![8, 9, 10]);
+    assert_eq!(page1["oldest_ms"].as_i64(), Some(8));
+    assert_eq!(page1["has_more"].as_bool(), Some(true));
+
+    let page2 = fetch(app.clone(), Some(8)).await;
+    let ts2: Vec<i64> = page2["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, vec![5, 6, 7]);
+    assert_eq!(page2["oldest_ms"].as_i64(), Some(5));
+    assert_eq!(page2["has_more"].as_bool(), Some(true));
+
+    let page3 = fetch(app.clone(), Some(5)).await;
+    let ts3: Vec<i64> = page3["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts3, vec![2, 3, 4]);
+    assert_eq!(page3["oldest_ms"].as_i64(), Some(2));
+    assert_eq!(page3["has_more"].as_bool(), Some(true));
+
+    let page4 = fetch(app, Some(2)).await;
+    let ts4: Vec<i64> = page4["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts4, vec![1]);
+    assert_eq!(page4["oldest_ms"].as_i64(), Some(1));
+    assert_eq!(page4["has_more"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn audit_tail_empty_result_reports_no_oldest_ms_or_has_more() {
+    // No entries older than ts=1 → empty window,
+    // oldest_ms=None, has_more=false.
+    let state = make_state();
+    let entries: Vec<_> = (1..=3).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&before_ms=1")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["entries"].as_array().unwrap().len(), 0);
+    assert!(v.get("oldest_ms").is_none() || v["oldest_ms"].is_null(),
+        "empty window should omit oldest_ms: got {v:?}");
+    assert_eq!(v["has_more"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn audit_tail_before_ms_combines_with_principal_filter() {
+    // Interleaved alice/bob; before_ms=100 should
+    // narrow to pre-100 AND principal=alice.
+    let mut seed = Vec::new();
+    for i in 1..=5  { seed.push(sample_entry_as(i,       "execute_rows", "alice")); }
+    for i in 6..=10 { seed.push(sample_entry_as(i,       "execute_rows", "bob")); }
+    for i in 11..=15 { seed.push(sample_entry_as(i + 100, "execute_rows", "alice")); }
+    let state = make_state();
+    let path = seed_audit_log(&seed);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=alice&before_ms=100")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap()
+        .iter().map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2, 3, 4, 5],
+        "expected pre-100 alice entries only");
+    assert_eq!(v["has_more"].as_bool(), Some(false));
+}

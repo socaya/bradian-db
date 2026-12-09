@@ -10,6 +10,7 @@
 // the ADR 0363 ReadOnlyBanner.
 
 import { useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
 import { Pill } from '@/components/Pill';
 import { EmptyState, ReadOnlyBanner } from '@/components/States';
 import { api } from '@/api/client';
@@ -62,14 +63,55 @@ function formatBytes(n?: number): string {
 }
 
 export function SecurityPage() {
+  // ADR 0396 — "Load older" uses before_ms to page
+  // backwards. `olderPages` holds frozen pages the
+  // user has walked back through; the live `tail`
+  // query always renders the newest window.
+  const [olderPages, setOlderPages] = useState<AuditEntry[][]>([]);
+  const [beforeCursor, setBeforeCursor] = useState<number | undefined>(undefined);
+
   const tail = useQuery({
     queryKey: ['audit-tail'],
     queryFn: () => api.auditTail(100),
-    refetchInterval: 5_000,
+    // Stop live-polling once the user starts paging
+    // backwards — otherwise each refetch would
+    // scroll the accumulated history back to the
+    // tail.
+    refetchInterval: olderPages.length === 0 ? 5_000 : false,
   });
 
   const entries: AuditEntry[] = tail.data?.entries ?? [];
   const parseErrors = tail.data?.parse_errors ?? 0;
+  const liveOldest = tail.data?.oldest_ms;
+  const effectiveCursor = beforeCursor ?? liveOldest;
+  const liveHasMore = tail.data?.has_more ?? false;
+
+  const loadOlder = async () => {
+    if (effectiveCursor === undefined) return;
+    const older = await api.auditTail(100, { before_ms: effectiveCursor });
+    setOlderPages((prev) => [...prev, older.entries]);
+    if (older.has_more && older.oldest_ms !== undefined) {
+      setBeforeCursor(older.oldest_ms);
+    } else {
+      setBeforeCursor(undefined);
+    }
+  };
+
+  const resetPagination = () => {
+    setOlderPages([]);
+    setBeforeCursor(undefined);
+  };
+
+  const canLoadOlder =
+    olderPages.length === 0 ? liveHasMore : beforeCursor !== undefined;
+  // Render newest-last: live tail, then each older
+  // page in the order they were loaded (newest-older
+  // first, oldest-older last). Reverse that for
+  // "oldest at top" display.
+  const allRows: AuditEntry[] = [
+    ...olderPages.slice().reverse().flat(),
+    ...entries,
+  ];
 
   return (
     <div className="stack">
@@ -121,15 +163,28 @@ export function SecurityPage() {
         <div className="panel-head">
           <h2>Audit log</h2>
           <div className="btn-row">
-            <Pill tone="info">{entries.length} entries</Pill>
+            <Pill tone="info">{allRows.length} entries</Pill>
             {parseErrors > 0 && (
               <Pill tone="warn">{parseErrors} unparseable</Pill>
             )}
+            {olderPages.length > 0 && (
+              <Pill tone="neutral">paged (live paused)</Pill>
+            )}
             {tail.isLoading && <Pill tone="neutral">loading…</Pill>}
             {tail.error && <Pill tone="err">read failed</Pill>}
+            {olderPages.length > 0 && (
+              <button className="btn" onClick={resetPagination}>
+                Back to live
+              </button>
+            )}
+            {canLoadOlder && (
+              <button className="btn" onClick={loadOlder}>
+                Load older
+              </button>
+            )}
           </div>
         </div>
-        {entries.length === 0 ? (
+        {allRows.length === 0 ? (
           <div className="panel-body">
             <EmptyState
               title={tail.error ? 'Audit log unreachable' : 'No audit events recorded'}
@@ -153,7 +208,7 @@ export function SecurityPage() {
               </tr>
             </thead>
             <tbody>
-              {entries.slice().reverse().map((e, i) => (
+              {allRows.slice().reverse().map((e, i) => (
                 <tr key={`${e.timestamp_ms}-${i}`}>
                   <td className="mono" title={new Date(e.timestamp_ms).toISOString()}>
                     {formatTs(e.timestamp_ms)}

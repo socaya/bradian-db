@@ -101,15 +101,24 @@ export const api = {
   // before the `limit` trailing-slice is taken, so a
   // busy log with one dominant principal doesn't flush
   // smaller principals out of view.
+  // ADR 0396 — `before_ms` is the backward cursor;
+  // pass the previous response's `oldest_ms` to load
+  // older entries.
   auditTail: (
     limit = 100,
-    filters: { principal?: string; action?: string; since_ms?: number } = {},
+    filters: {
+      principal?: string;
+      action?: string;
+      since_ms?: number;
+      before_ms?: number;
+    } = {},
   ) => {
     const params = new URLSearchParams();
     params.set('limit', String(Math.max(1, Math.min(1000, limit))));
     if (filters.principal) params.set('principal', filters.principal);
     if (filters.action) params.set('action', filters.action);
     if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
+    if (filters.before_ms !== undefined) params.set('before_ms', String(filters.before_ms));
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

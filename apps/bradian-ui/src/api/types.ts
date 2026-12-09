@@ -196,4 +196,11 @@ export interface AuditEntry {
 export interface AuditTailResponse {
   entries: AuditEntry[];
   parse_errors: number;
+  /// ADR 0396 — smallest timestamp_ms in the
+  /// returned window, or absent when empty. Pass
+  /// back as `before_ms` to load older entries.
+  oldest_ms?: number;
+  /// ADR 0396 — true if the bounded window evicted
+  /// older entries (more pages available).
+  has_more: boolean;
 }
