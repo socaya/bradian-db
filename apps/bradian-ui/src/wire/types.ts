@@ -67,6 +67,58 @@ export interface WireExecuteRequest {
   deadline_ms?: number;
 }
 
+// ADR 0395 — NDJSON streaming frame types.
+// `header` always first (unless `error` lands pre-
+// scan), `row` repeats, `end` closes. `command`
+// frames stand alone (no header/row). `error` can
+// appear in place of any later frame.
+
+export interface WireStreamHeader {
+  type: 'header';
+  columns: string[];
+  column_types: WireType[];
+  deadline_ms?: number;
+}
+
+export interface WireStreamRow {
+  type: 'row';
+  row: WireValue[];
+}
+
+export interface WireStreamEnd {
+  type: 'end';
+  rows_returned: number;
+  bytes_emitted: number;
+  duration_ms: number;
+  duration_us: number;
+  cancel_cause?: string;
+}
+
+export interface WireStreamCommand {
+  type: 'command';
+  affected: number;
+  duration_ms: number;
+  duration_us: number;
+  deadline_ms?: number;
+}
+
+export interface WireStreamError {
+  type: 'error';
+  code: number;
+  message: string;
+  duration_ms: number;
+  duration_us: number;
+  deadline_ms?: number;
+  cancel_cause?: string;
+}
+
+export type WireStreamFrame =
+  | WireStreamHeader
+  | WireStreamRow
+  | WireStreamEnd
+  | WireStreamCommand
+  | WireStreamError;
+
 /// Render a `WireValue` back to a UI-displayable string.
 /// Null → "NULL", decimal/int → the literal, timestamp
 /// → ISO-ish local time, bool → "true"/"false".

@@ -13,8 +13,9 @@ import { api, ApiError } from '@/api/client';
 import { Pill } from '@/components/Pill';
 import { FailedState } from '@/components/States';
 import type { QueryRequest, QueryResponse, ExplainPlan, ValueJson } from '@/api/types';
-import { cancelRequest, executeSql, WireExecuteError } from '@/wire/client';
+import { cancelRequest, executeSql, streamSql, WireExecuteError } from '@/wire/client';
 import { useRef } from 'react';
+import type { WireStreamFrame, WireValue } from '@/wire/types';
 import { renderCell as renderWireCell } from '@/wire/types';
 import type { WireExecuteResponse, WireRowSet } from '@/wire/types';
 
@@ -145,9 +146,16 @@ function DslPanel() {
 function SqlPanel() {
   const [source, setSource] = useState(SAMPLE_SQL);
   const [deadlineText, setDeadlineText] = useState('');
-  // Request id of the currently-running SQL, if any.
-  // Kept in a ref so the Cancel button can read it
-  // without re-rendering mid-flight.
+  const [streamMode, setStreamMode] = useState(false);
+  // Streaming state the UI reads while rows arrive.
+  // `null` outside of a stream run.
+  const [streamState, setStreamState] = useState<null | {
+    header?: Extract<WireStreamFrame, { type: 'header' }>;
+    rows: WireValue[][];
+    end?: Extract<WireStreamFrame, { type: 'end' }>;
+    command?: Extract<WireStreamFrame, { type: 'command' }>;
+    error?: Extract<WireStreamFrame, { type: 'error' }>;
+  }>(null);
   const inflightId = useRef<string | null>(null);
 
   const run = useMutation<WireExecuteResponse, Error, void>({
@@ -158,10 +166,6 @@ function SqlPanel() {
       if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs <= 0)) {
         throw new Error('deadline_ms must be a positive integer');
       }
-      // Generate a per-run id so the Cancel button
-      // (ADR 0394) can target this specific scan.
-      // crypto.randomUUID is available in every
-      // browser we support.
       const requestId = crypto.randomUUID();
       inflightId.current = requestId;
       try {
@@ -172,7 +176,45 @@ function SqlPanel() {
     },
   });
 
-  const onRun = () => run.mutate();
+  const runStream = useMutation<void, Error, void>({
+    mutationFn: async () => {
+      const deadlineMs = deadlineText.trim() === ''
+        ? undefined
+        : Number(deadlineText.trim());
+      if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs <= 0)) {
+        throw new Error('deadline_ms must be a positive integer');
+      }
+      const requestId = crypto.randomUUID();
+      inflightId.current = requestId;
+      setStreamState({ rows: [] });
+      try {
+        for await (const frame of streamSql(source, { deadlineMs, requestId })) {
+          setStreamState((prev) => {
+            if (!prev) return prev;
+            switch (frame.type) {
+              case 'header':  return { ...prev, header: frame };
+              case 'row':     return { ...prev, rows: [...prev.rows, frame.row] };
+              case 'end':     return { ...prev, end: frame };
+              case 'command': return { ...prev, command: frame };
+              case 'error':   return { ...prev, error: frame };
+            }
+          });
+        }
+      } finally {
+        inflightId.current = null;
+      }
+    },
+  });
+
+  const pending = run.isPending || runStream.isPending;
+
+  const onRun = () => {
+    if (streamMode) {
+      runStream.mutate();
+    } else {
+      run.mutate();
+    }
+  };
   const onCancel = () => {
     const id = inflightId.current;
     if (id) void cancelRequest(id).catch(() => {});
@@ -184,6 +226,18 @@ function SqlPanel() {
         <div className="panel-head">
           <h2>SQL</h2>
           <div className="btn-row">
+            <label style={{
+              display: 'inline-flex', gap: 'var(--sp-2)',
+              alignItems: 'center', fontSize: 'var(--fs-12)',
+            }}>
+              <input
+                type="checkbox"
+                checked={streamMode}
+                onChange={(e) => setStreamMode(e.target.checked)}
+                disabled={pending}
+              />
+              stream (NDJSON)
+            </label>
             <input
               className="input mono"
               style={{ width: 160 }}
@@ -191,13 +245,13 @@ function SqlPanel() {
               value={deadlineText}
               onChange={(e) => setDeadlineText(e.target.value)}
             />
-            {run.isPending && (
+            {pending && (
               <button className="btn" onClick={onCancel}>
                 Cancel
               </button>
             )}
-            <button className="btn primary" onClick={onRun} disabled={run.isPending}>
-              {run.isPending ? 'Running…' : 'Run'}
+            <button className="btn primary" onClick={onRun} disabled={pending}>
+              {pending ? 'Running…' : 'Run'}
             </button>
           </div>
         </div>
@@ -212,14 +266,131 @@ function SqlPanel() {
         </div>
       </section>
 
-      {run.data && <WireResultPane result={run.data} />}
-      {run.error && (
+      {!streamMode && run.data && <WireResultPane result={run.data} />}
+      {!streamMode && run.error && (
         <FailedState
           message={wireMessage(run.error)}
           retry={onRun}
         />
       )}
+      {streamMode && streamState && (
+        <WireStreamPane
+          state={streamState}
+          pending={runStream.isPending}
+        />
+      )}
+      {streamMode && runStream.error && (
+        <FailedState
+          message={wireMessage(runStream.error)}
+          retry={onRun}
+        />
+      )}
     </>
+  );
+}
+
+function WireStreamPane({ state, pending }: {
+  state: {
+    header?: Extract<WireStreamFrame, { type: 'header' }>;
+    rows: WireValue[][];
+    end?: Extract<WireStreamFrame, { type: 'end' }>;
+    command?: Extract<WireStreamFrame, { type: 'command' }>;
+    error?: Extract<WireStreamFrame, { type: 'error' }>;
+  };
+  pending: boolean;
+}) {
+  if (state.command) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <h2>Result</h2>
+          <div className="btn-row">
+            <Pill tone="ok">command</Pill>
+            <span className="mono" style={{ fontSize: 'var(--fs-12)' }}>
+              {state.command.affected} affected ·{' '}
+              {formatDuration(state.command.duration_us)}
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  }
+  if (state.error) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <h2>Error</h2>
+          <div className="btn-row">
+            <Pill tone={state.error.cancel_cause === 'deadline' ? 'warn' : 'err'}>
+              {state.error.cancel_cause ?? `code ${state.error.code}`}
+            </Pill>
+            <span className="mono" style={{ fontSize: 'var(--fs-12)' }}>
+              {formatDuration(state.error.duration_us)}
+            </span>
+          </div>
+        </div>
+        <div className="panel-body">
+          <div className="mono" style={{ whiteSpace: 'pre-wrap' }}>
+            {state.error.message}
+          </div>
+        </div>
+      </section>
+    );
+  }
+  const header = state.header;
+  const end = state.end;
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <h2>Result</h2>
+        <div className="btn-row">
+          <Pill tone={pending ? 'info' : 'ok'}>
+            {pending ? 'streaming' : 'rows'}
+          </Pill>
+          <span className="mono" style={{ fontSize: 'var(--fs-12)' }}>
+            {state.rows.length} rows
+            {end && <> · {formatBytes(end.bytes_emitted)} · {formatDuration(end.duration_us)}</>}
+            {header?.deadline_ms !== undefined && <> · deadline {header.deadline_ms}ms</>}
+          </span>
+        </div>
+      </div>
+      <div className="scroll" style={{ borderRadius: 0, borderLeft: 0, borderRight: 0 }}>
+        <table className="table">
+          <thead>
+            <tr>
+              {(header?.columns ?? []).map((c, i) => (
+                <th key={c}>
+                  {c}
+                  <span className="mono" style={{
+                    color: 'var(--text-muted)',
+                    fontSize: 'var(--fs-11)',
+                    marginLeft: 'var(--sp-2)',
+                  }}>
+                    {header?.column_types[i] ?? ''}
+                  </span>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {state.rows.map((row, i) => (
+              <tr key={i}>
+                {row.map((cell, j) => (
+                  <td key={j} className="mono">
+                    {renderWireCell(cell)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+            {state.rows.length === 0 && !pending && (
+              <tr className="row-empty">
+                <td colSpan={header?.columns.length ?? 1}>no rows</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }
 

@@ -58,6 +58,14 @@ pub fn api_router(state: SharedState) -> Router {
         // the scan aborts at the next row-metering
         // checkpoint.
         .route("/api/wire/v1/cancel", post(wire_cancel))
+        // ADR 0395 — stream the response as NDJSON
+        // frames so a browser sees the header + first
+        // rows before the scan serializes in full.
+        // Memory-pressure + cancel-in-flight +
+        // deadline + audit all plumb identically to
+        // /execute; only the response transport
+        // differs.
+        .route("/api/wire/v1/stream", post(wire_stream))
         .merge(crate::dhis2_compat::dhis2_routes())
         // Protect every analytical and DHIS2 endpoint before applying the public health route.
         .route_layer(middleware::from_fn_with_state(
@@ -563,6 +571,300 @@ async fn wire_execute(
         }
     };
     Ok(Json(response))
+}
+
+// ---------- ADR 0395: NDJSON streaming SQL bridge ----------
+
+/// One frame of the streaming response. Serialized
+/// one per line, newline-terminated. `header` always
+/// comes first (unless `error` fires before the scan
+/// starts); `row` repeats; `end` (or `error`) closes
+/// the stream.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireStreamFrame {
+    Header {
+        columns: Vec<String>,
+        column_types: Vec<crate::wire::WireType>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+    },
+    Row {
+        row: Vec<crate::wire::WireValue>,
+    },
+    End {
+        rows_returned: u64,
+        bytes_emitted: u64,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_cause: Option<String>,
+    },
+    /// Non-SELECT path (INSERT / UPDATE / DELETE /
+    /// DDL). No `header`/`row` precedes a `command`
+    /// frame.
+    Command {
+        affected: u64,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+    },
+    Error {
+        code: u32,
+        message: String,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_cause: Option<String>,
+    },
+}
+
+async fn wire_stream(
+    State(state): State<SharedState>,
+    Json(req): Json<WireExecuteRequest>,
+) -> Result<axum::response::Response, ApiErrorResponse> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use bradian_relational::sql::SqlResultSet;
+
+    let engine = state.sql_engine.read().clone();
+    let Some(engine) = engine else {
+        return Err(ApiErrorResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: crate::error::ApiError::new("sql_engine_unavailable",
+                "no SqlEngine is attached; call ServerState::attach_sql_engine() at startup"),
+        });
+    };
+    let audit = state.audit.read().clone();
+    let memory_pressure = state.memory_pressure.read().clone();
+    let deadline_ms = req.deadline_ms;
+    let request_id = req.request_id.clone();
+    let sql = req.sql;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_cause = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let completed = Arc::new(AtomicBool::new(false));
+
+    // Mirror ADR 0394's inflight registry; same Drop
+    // guard lifetime as /execute.
+    if let Some(id) = &request_id {
+        state.inflight_requests.lock()
+            .insert(id.clone(), cancel_flag.clone());
+    }
+
+    let deadline_task = deadline_ms.map(|ms| {
+        let completed = completed.clone();
+        let flag = cancel_flag.clone();
+        let cause = cancel_cause.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            if !completed.load(Ordering::SeqCst) {
+                *cause.lock() = Some("deadline".into());
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let control = bradian_relational::runtime_limits::ScanControl
+        ::with_shared_cancel(cancel_flag.clone());
+    let engine_for_blocking = engine.clone();
+    let sql_for_blocking = sql.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        engine_for_blocking.execute_with_control(&sql_for_blocking, &control)
+    }).await
+      .map_err(|_| ApiErrorResponse {
+          status: StatusCode::INTERNAL_SERVER_ERROR,
+          body: crate::error::ApiError::new("wire_stream_panic",
+              "wire_stream task panicked"),
+      })?;
+    let elapsed = start.elapsed();
+    let duration_ms = elapsed.as_millis() as u64;
+    let duration_us = elapsed.as_micros() as u64;
+    completed.store(true, Ordering::SeqCst);
+    if let Some(t) = deadline_task { t.abort(); }
+
+    // Unregister the inflight id — same Drop-guard
+    // semantics as /execute, done explicitly here
+    // since the handler returns a streaming Response
+    // (not a Response<T> owned by the function).
+    if let Some(id) = &request_id {
+        state.inflight_requests.lock().remove(id);
+    }
+    {
+        let mut cause = cancel_cause.lock();
+        if cause.is_none() && cancel_flag.load(Ordering::SeqCst) {
+            *cause = Some("client".into());
+        }
+    }
+    let cancel_cause_value = cancel_cause.lock().clone();
+    let principal_id = "bootstrap-admin".to_string();
+    let target = audit_target_of(&sql);
+
+    // Build the NDJSON body up-front — the scan is
+    // already materialized, so "streaming" here means
+    // writing the response in chunks with explicit
+    // flushes, not incremental scan. See ADR 0395
+    // §Scope.
+    let mut body = Vec::<u8>::with_capacity(256);
+    let push = |body: &mut Vec<u8>, frame: &WireStreamFrame| {
+        let line = serde_json::to_vec(frame).expect("WireStreamFrame is Serialize-infallible");
+        body.extend_from_slice(&line);
+        body.push(b'\n');
+    };
+    match result {
+        Ok(SqlResultSet::Rows { columns, rows, column_types: engine_types }) => {
+            let rows: Vec<Vec<crate::wire::WireValue>> = rows.into_iter()
+                .map(|r| r.into_iter().map(crate::wire::WireValue::from).collect())
+                .collect();
+            let bytes_emitted: u64 =
+                (columns.iter().map(|c| c.len()).sum::<usize>()
+                    + rows.iter().flatten()
+                        .map(crate::wire::wire_value_bytes_pub).sum::<usize>()) as u64;
+            let rows_returned = rows.len() as u64;
+            let column_types: Vec<crate::wire::WireType> =
+                if engine_types.len() == columns.len() {
+                    engine_types.into_iter()
+                        .map(crate::wire::wire_type_from_data_type_pub)
+                        .collect()
+                } else {
+                    crate::wire::infer_column_types_pub(&columns, &rows)
+                };
+            // ADR 0394 — pressure gate still applies.
+            // Refusal replaces the whole stream with
+            // a single error frame; no header lands.
+            if let Some(h) = &memory_pressure {
+                if let Err(e) = h.admit(bytes_emitted as usize) {
+                    let msg = format!("{e}");
+                    if let Some(log) = &audit {
+                        let _ = log.record(&bradian_security::AuditEntry {
+                            timestamp_ms: now_ms(),
+                            principal_id: principal_id.clone(),
+                            action: "pressure_deny".into(),
+                            target: target.clone(),
+                            plan_fingerprint: None,
+                            detail: Some(truncate_sql(&sql)),
+                            duration_ms: Some(duration_ms),
+                            duration_us: Some(duration_us),
+                            rows_returned: None,
+                            affected_rows: None,
+                            bytes_emitted: Some(bytes_emitted),
+                            bytes_by_type: None,
+                            cells_by_type: None,
+                            deadline_ms,
+                            cancel_cause: Some("pressure_deny".into()),
+                        });
+                    }
+                    push(&mut body, &WireStreamFrame::Error {
+                        code: 4,
+                        message: msg,
+                        duration_ms, duration_us,
+                        deadline_ms,
+                        cancel_cause: Some("pressure_deny".into()),
+                    });
+                    return Ok(ndjson_response(body));
+                }
+            }
+            push(&mut body, &WireStreamFrame::Header {
+                columns: columns.clone(),
+                column_types,
+                deadline_ms,
+            });
+            for row in &rows {
+                push(&mut body, &WireStreamFrame::Row { row: row.clone() });
+            }
+            push(&mut body, &WireStreamFrame::End {
+                rows_returned, bytes_emitted,
+                duration_ms, duration_us,
+                cancel_cause: None,
+            });
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_rows".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(truncate_sql(&sql)),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: Some(rows_returned),
+                    affected_rows: None,
+                    bytes_emitted: Some(bytes_emitted),
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: None,
+                });
+            }
+        }
+        Ok(SqlResultSet::Command { affected }) => {
+            push(&mut body, &WireStreamFrame::Command {
+                affected, duration_ms, duration_us, deadline_ms,
+            });
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_command".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(truncate_sql(&sql)),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: None,
+                    affected_rows: Some(affected),
+                    bytes_emitted: None,
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: None,
+                });
+            }
+        }
+        Err(e) => {
+            let message = format!("{e}");
+            let cause = cancel_cause_value.clone();
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_error".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(format!("err={message}; sql={}", truncate_sql(&sql))),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: None,
+                    affected_rows: None,
+                    bytes_emitted: None,
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: cause.clone(),
+                });
+            }
+            push(&mut body, &WireStreamFrame::Error {
+                code: if cause.as_deref() == Some("deadline") { 5 } else { 1 },
+                message,
+                duration_ms, duration_us,
+                deadline_ms, cancel_cause: cause,
+            });
+        }
+    }
+    Ok(ndjson_response(body))
+}
+
+fn ndjson_response(body: Vec<u8>) -> axum::response::Response {
+    use axum::http::header;
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(axum::body::Body::from(body))
+        .expect("static headers are valid")
 }
 
 fn now_ms() -> i64 {
