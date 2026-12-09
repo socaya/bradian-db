@@ -46,6 +46,12 @@ pub fn api_router(state: SharedState) -> Router {
         // operator can't accidentally page in a 10 GB
         // log.
         .route("/api/analytics/v1/audit/tail", get(audit_tail))
+        // ADR 0393 — browser-reachable Bradian SQL
+        // execution. Routes through the shared
+        // `SqlEngine` the wire protocol uses; the typed
+        // response mirrors `WireMessage::RowSet /
+        // Command / ErrorMsg` as JSON.
+        .route("/api/wire/v1/execute", post(wire_execute))
         .merge(crate::dhis2_compat::dhis2_routes())
         // Protect every analytical and DHIS2 endpoint before applying the public health route.
         .route_layer(middleware::from_fn_with_state(
@@ -203,6 +209,259 @@ fn tail_audit(
         window.push_back(entry);
     }
     Ok(AuditTailResponse { entries: window.into(), parse_errors })
+}
+
+// ---------- ADR 0393: HTTP SQL bridge ----------
+
+/// Request body for `POST /api/wire/v1/execute`. The
+/// deadline is OPTIONAL — omit it to let the statement
+/// run to completion.
+#[derive(Debug, Deserialize)]
+pub struct WireExecuteRequest {
+    pub sql: String,
+    /// ADR 0357 — client-side deadline in whole
+    /// milliseconds. When present and the SQL does not
+    /// complete within the deadline, the handler flips
+    /// a shared cancel flag; the scan returns
+    /// `Cancelled` at its next row-metering checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+}
+
+/// Response body for `POST /api/wire/v1/execute`.
+/// Tagged-union mirror of `wire::WireMessage` reply
+/// variants with the Execute-path audit fields
+/// (`duration_ms`, `duration_us`, `rows_returned`,
+/// `bytes_emitted`, `deadline_ms`, `cancel_cause`)
+/// surfaced on every variant so a Studio client can
+/// render them without a separate /audit/tail fetch.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireExecuteResponse {
+    RowSet {
+        columns: Vec<String>,
+        column_types: Vec<crate::wire::WireType>,
+        rows: Vec<Vec<crate::wire::WireValue>>,
+        rows_returned: u64,
+        bytes_emitted: u64,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_cause: Option<String>,
+    },
+    Command {
+        affected: u64,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+    },
+    ErrorMsg {
+        code: u32,
+        message: String,
+        duration_ms: u64,
+        duration_us: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancel_cause: Option<String>,
+    },
+}
+
+async fn wire_execute(
+    State(state): State<SharedState>,
+    Json(req): Json<WireExecuteRequest>,
+) -> Result<Json<WireExecuteResponse>, ApiErrorResponse> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use bradian_relational::sql::SqlResultSet;
+
+    let engine = state.sql_engine.read().clone();
+    let Some(engine) = engine else {
+        return Err(ApiErrorResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: crate::error::ApiError::new("sql_engine_unavailable",
+                "no SqlEngine is attached; call ServerState::attach_sql_engine() at startup"),
+        });
+    };
+    let audit = state.audit.read().clone();
+    let deadline_ms = req.deadline_ms;
+    let sql = req.sql;
+
+    // ADR 0351 — shared cancel flag the deadline
+    // watcher flips. Same shape the wire handler uses.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_cause = Arc::new(parking_lot::Mutex::new(None::<String>));
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let deadline_task = deadline_ms.map(|ms| {
+        let completed = completed.clone();
+        let flag = cancel_flag.clone();
+        let cause = cancel_cause.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            if !completed.load(Ordering::SeqCst) {
+                *cause.lock() = Some("deadline".into());
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+
+    let start = std::time::Instant::now();
+    let control = bradian_relational::runtime_limits::ScanControl
+        ::with_shared_cancel(cancel_flag.clone());
+    // Run the SQL on the blocking pool so a long scan
+    // doesn't tie up a tokio worker.
+    let engine_for_blocking = engine.clone();
+    let sql_for_blocking = sql.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        engine_for_blocking.execute_with_control(&sql_for_blocking, &control)
+    }).await
+      .map_err(|_| ApiErrorResponse {
+          status: StatusCode::INTERNAL_SERVER_ERROR,
+          body: crate::error::ApiError::new("wire_execute_panic",
+              "wire_execute task panicked"),
+      })?;
+    let elapsed = start.elapsed();
+    let duration_ms = elapsed.as_millis() as u64;
+    let duration_us = elapsed.as_micros() as u64;
+    completed.store(true, Ordering::SeqCst);
+    if let Some(t) = deadline_task { t.abort(); }
+
+    let cancel_cause_value = cancel_cause.lock().clone();
+    let principal_id = "bootstrap-admin".to_string();
+    let target = audit_target_of(&sql);
+
+    let response = match result {
+        Ok(SqlResultSet::Rows { columns, rows, column_types: engine_types }) => {
+            let rows: Vec<Vec<crate::wire::WireValue>> = rows.into_iter()
+                .map(|r| r.into_iter().map(crate::wire::WireValue::from).collect())
+                .collect();
+            let bytes_emitted: u64 =
+                (columns.iter().map(|c| c.len()).sum::<usize>()
+                    + rows.iter().flatten()
+                        .map(crate::wire::wire_value_bytes_pub).sum::<usize>()) as u64;
+            let rows_returned = rows.len() as u64;
+            let column_types: Vec<crate::wire::WireType> =
+                if engine_types.len() == columns.len() {
+                    engine_types.into_iter()
+                        .map(crate::wire::wire_type_from_data_type_pub)
+                        .collect()
+                } else {
+                    crate::wire::infer_column_types_pub(&columns, &rows)
+                };
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_rows".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(truncate_sql(&sql)),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: Some(rows_returned),
+                    affected_rows: None,
+                    bytes_emitted: Some(bytes_emitted),
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: None,
+                });
+            }
+            WireExecuteResponse::RowSet {
+                columns, column_types, rows,
+                rows_returned, bytes_emitted,
+                duration_ms, duration_us,
+                deadline_ms, cancel_cause: None,
+            }
+        }
+        Ok(SqlResultSet::Command { affected }) => {
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_command".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(truncate_sql(&sql)),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: None,
+                    affected_rows: Some(affected),
+                    bytes_emitted: None,
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: None,
+                });
+            }
+            WireExecuteResponse::Command {
+                affected, duration_ms, duration_us, deadline_ms,
+            }
+        }
+        Err(e) => {
+            let message = format!("{e}");
+            let cause = cancel_cause_value.clone();
+            // The engine's Cancelled surfaces as an
+            // error; stamp cancel_cause so the client
+            // can distinguish deadline-fired from
+            // ordinary errors.
+            if let Some(log) = &audit {
+                let _ = log.record(&bradian_security::AuditEntry {
+                    timestamp_ms: now_ms(),
+                    principal_id: principal_id.clone(),
+                    action: "execute_error".into(),
+                    target: target.clone(),
+                    plan_fingerprint: None,
+                    detail: Some(format!("err={message}; sql={}", truncate_sql(&sql))),
+                    duration_ms: Some(duration_ms),
+                    duration_us: Some(duration_us),
+                    rows_returned: None,
+                    affected_rows: None,
+                    bytes_emitted: None,
+                    bytes_by_type: None,
+                    cells_by_type: None,
+                    deadline_ms,
+                    cancel_cause: cause.clone(),
+                });
+            }
+            WireExecuteResponse::ErrorMsg {
+                code: if cause.as_deref() == Some("deadline") { 5 } else { 1 },
+                message,
+                duration_ms, duration_us,
+                deadline_ms, cancel_cause: cause,
+            }
+        }
+    };
+    Ok(Json(response))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn truncate_sql(sql: &str) -> String {
+    const MAX: usize = 400;
+    if sql.len() <= MAX { return sql.into(); }
+    let mut s = sql[..MAX].to_string();
+    s.push('…');
+    s
+}
+
+fn audit_target_of(sql: &str) -> String {
+    // Same first-token heuristic the wire handler uses
+    // (ADR 0339 §target field).
+    let first = sql.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    match first.as_str() {
+        "select" | "insert" | "update" | "delete"
+        | "create" | "drop"   | "alter"  => first,
+        _ => "unknown".into(),
+    }
 }
 
 /// Serve the API alongside a built static UI. `ui_dir` must contain `index.html` plus

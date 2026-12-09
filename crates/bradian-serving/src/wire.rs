@@ -108,6 +108,32 @@ pub(crate) fn wire_type_from_data_type(
     }
 }
 
+/// ADR 0393 — re-export for `routes::wire_execute` so
+/// the HTTP SQL bridge can project types the same way
+/// the wire handler does. Wraps `wire_type_from_data_type`.
+pub fn wire_type_from_data_type_pub(
+    t: bradian_relational::DataType,
+) -> WireType {
+    wire_type_from_data_type(t)
+}
+
+/// ADR 0393 — re-export for `routes::wire_execute` so
+/// the HTTP SQL bridge can measure payload size the same
+/// way the wire handler does.
+pub fn wire_value_bytes_pub(v: &WireValue) -> usize {
+    wire_value_bytes(v)
+}
+
+/// ADR 0393 — re-export for `routes::wire_execute` so
+/// the HTTP SQL bridge falls back to row inference the
+/// same way the wire handler does when the engine
+/// didn't populate `column_types`.
+pub fn infer_column_types_pub(
+    columns: &[String], rows: &[Vec<WireValue>],
+) -> Vec<WireType> {
+    infer_column_types(columns, rows)
+}
+
 /// ADR 0340 fallback — infer per-column types from the
 /// row set when the engine did not populate
 /// `SqlResultSet::Rows::column_types`. Scans the first

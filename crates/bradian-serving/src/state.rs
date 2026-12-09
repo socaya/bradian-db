@@ -10,9 +10,12 @@ use crate::engine::AnalyticsEngine;
 use crate::jobs::JobRegistry;
 use crate::routes::DataProduct;
 
-#[derive(Debug)]
 pub struct ServerState {
     pub engine: Arc<AnalyticsEngine>,
+    // Fields that don't impl Debug (SqlEngine, AuditLog)
+    // keep ServerState out of the auto-Debug derive; the
+    // existing `impl Debug` below renders only the
+    // interesting state.
     pub query_history: RwLock<Vec<QueryHistoryEntry>>,
     pub data_products: RwLock<HashMap<String, DataProduct>>,
     pub jobs: Arc<JobRegistry>,
@@ -38,6 +41,33 @@ pub struct ServerState {
     /// by the wire handler and rotated by operator
     /// tooling; the HTTP endpoint is read-only.
     pub audit_log_path: RwLock<Option<std::path::PathBuf>>,
+    /// ADR 0393 — optional reference to a shared
+    /// `SqlEngine` so the Studio's HTTP SQL bridge can
+    /// route ad-hoc Bradian SQL through the same engine
+    /// the wire protocol uses. `None` leaves
+    /// `POST /api/wire/v1/execute` returning 503, which
+    /// preserves pre-0393 deployments.
+    pub sql_engine: RwLock<Option<Arc<bradian_relational::sql::SqlEngine>>>,
+    /// ADR 0393 — optional live audit log the HTTP SQL
+    /// bridge writes to. Separate from `audit_log_path`
+    /// (which is read-only) because this route needs to
+    /// APPEND entries itself. Share the same handle the
+    /// wire handler writes to so both paths produce a
+    /// single JSONL.
+    pub audit: RwLock<Option<Arc<bradian_security::AuditLog>>>,
+}
+
+impl std::fmt::Debug for ServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerState")
+            .field("query_history_size", &self.query_history.read().len())
+            .field("data_products", &self.data_products.read().len())
+            .field("wire_server_attached", &self.wire_server.read().is_some())
+            .field("audit_log_path",     &self.audit_log_path.read())
+            .field("sql_engine_attached", &self.sql_engine.read().is_some())
+            .field("audit_attached",     &self.audit.read().is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +105,30 @@ impl ServerState {
             metrics: bradian_relational::metrics::MetricsRegistry::new(),
             wire_server: RwLock::new(None),
             audit_log_path: RwLock::new(None),
+            sql_engine: RwLock::new(None),
+            audit: RwLock::new(None),
         })
+    }
+
+    /// ADR 0393 — install the shared `SqlEngine` the HTTP
+    /// SQL bridge should execute through. Overwrites any
+    /// previously-installed engine.
+    pub fn attach_sql_engine(
+        &self,
+        engine: Arc<bradian_relational::sql::SqlEngine>,
+    ) {
+        *self.sql_engine.write() = Some(engine);
+    }
+
+    /// ADR 0393 — install the shared `AuditLog` the HTTP
+    /// SQL bridge should append to. Sharing the same
+    /// handle with the wire handler keeps HTTP + wire
+    /// writes in a single JSONL file.
+    pub fn attach_audit_log(
+        &self,
+        log: Arc<bradian_security::AuditLog>,
+    ) {
+        *self.audit.write() = Some(log);
     }
 
     /// ADR 0386 — install an `Arc<WireServer>` reference

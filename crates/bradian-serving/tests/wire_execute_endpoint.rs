@@ -1,0 +1,194 @@
+//! ADR 0393 — `POST /api/wire/v1/execute` integration
+//! test. Ad-hoc Bradian SQL goes in, typed row-set
+//! JSON (with ADR 0338 `WireValue` variants + ADR 0340
+//! `column_types`) comes out, and the handler writes
+//! an audit entry to the shared `AuditLog`.
+//!
+//! Protected by the same bearer-token middleware as
+//! the rest of `/api/analytics/v1`; register a
+//! bootstrap-admin token and send the Bearer header
+//! on every request.
+
+use std::sync::Arc;
+
+use axum::body::to_bytes;
+use axum::http::{Request, StatusCode};
+use bradian_catalog::Catalog;
+use bradian_relational::sql::SqlEngine;
+use bradian_security::AuditLog;
+use bradian_serving::{router, AnalyticsEngine, ServerState};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+fn admin_token() -> String { "a".repeat(64) }
+
+fn make_state_with_sql() -> (
+    bradian_serving::state::SharedState,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let anadir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        anadir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(anadir);
+
+    let sqldir = tempdir().unwrap();
+    let sql_engine = Arc::new(SqlEngine::open(sqldir.path()).unwrap());
+    for sql in [
+        "CREATE DATABASE t",
+        "CREATE SCHEMA t.public",
+        "CREATE TABLE t.public.items (id BIGINT NOT NULL, label TEXT, PRIMARY KEY(id))",
+        "INSERT INTO t.public.items(id, label) VALUES(1, 'alpha')",
+        "INSERT INTO t.public.items(id, label) VALUES(2, 'beta')",
+    ] { sql_engine.execute(sql).unwrap(); }
+    // Keep the sqldir alive for the lifetime of the test
+    // by leaking it — the TempDir would otherwise Drop
+    // here and delete the engine's root.
+    std::mem::forget(sqldir);
+
+    let auditdir = tempdir().unwrap();
+    let audit_path = auditdir.path().join("audit.log");
+    let audit = Arc::new(AuditLog::open(audit_path.clone()).unwrap());
+
+    let state = ServerState::new(engine);
+    state.register_bootstrap_admin(&admin_token()).unwrap();
+    state.attach_sql_engine(sql_engine);
+    state.attach_audit_log(audit);
+    (state, audit_path, auditdir)
+}
+
+async fn post_execute(
+    state: bradian_serving::state::SharedState, body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string())).unwrap()
+    ).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, v)
+}
+
+fn read_audit_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let bytes = std::fs::read_to_string(path).unwrap_or_default();
+    bytes.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_rows_returns_typed_row_set_and_audits_execute_rows() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let (status, body) = post_execute(state, r#"{"sql":"SELECT id, label FROM t.public.items"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "row_set");
+    assert_eq!(body["columns"], serde_json::json!(["id", "label"]));
+    assert_eq!(body["column_types"], serde_json::json!(["int64", "string"]));
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0]["type"], "int64");
+    assert_eq!(rows[0][0]["value"], 1);
+    assert_eq!(rows[0][1]["type"], "string");
+    assert_eq!(rows[0][1]["value"], "alpha");
+    assert_eq!(body["rows_returned"].as_u64(), Some(2));
+    assert!(body["bytes_emitted"].as_u64().unwrap_or(0) > 0);
+    assert!(body["duration_us"].as_u64().unwrap_or(0) > 0);
+    assert!(body.get("cancel_cause").is_none() || body["cancel_cause"].is_null());
+
+    let entries = read_audit_lines(&audit_path);
+    let rows_entry = entries.iter().find(|e| e["action"] == "execute_rows")
+        .expect("execute_rows entry must land in audit");
+    assert_eq!(rows_entry["principal_id"], "bootstrap-admin");
+    assert_eq!(rows_entry["rows_returned"].as_u64(), Some(2));
+    assert!(rows_entry["bytes_emitted"].as_u64().unwrap_or(0) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_command_returns_affected_and_audits_execute_command() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"INSERT INTO t.public.items(id, label) VALUES(3, 'gamma')"}"#,
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "command");
+    assert_eq!(body["affected"].as_u64(), Some(1));
+    assert!(body["duration_us"].as_u64().unwrap_or(0) > 0);
+
+    let entries = read_audit_lines(&audit_path);
+    let cmd_entry = entries.iter().find(|e| e["action"] == "execute_command")
+        .expect("execute_command entry must land in audit");
+    assert_eq!(cmd_entry["affected_rows"].as_u64(), Some(1));
+    assert_eq!(cmd_entry["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_error_returns_error_msg_and_audits_execute_error() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"SELECT does_not_exist FROM t.public.items"}"#,
+    ).await;
+    assert_eq!(status, StatusCode::OK,
+        "ErrorMsg is a successful HTTP response carrying an error payload");
+    assert_eq!(body["type"], "error_msg");
+    assert_eq!(body["code"].as_u64(), Some(1),
+        "non-deadline errors use code 1");
+    assert!(!body["message"].as_str().unwrap_or("").is_empty());
+
+    let entries = read_audit_lines(&audit_path);
+    let err_entry = entries.iter().find(|e| e["action"] == "execute_error")
+        .expect("execute_error entry must land in audit");
+    assert_eq!(err_entry["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_ms_echoes_on_row_set() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items", "deadline_ms": 10000}"#,
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "row_set");
+    assert_eq!(body["deadline_ms"].as_u64(), Some(10_000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_requests_are_rejected() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_sql_engine_attached_returns_503() {
+    let dir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        dir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(dir);
+    let state = ServerState::new(engine);
+    state.register_bootstrap_admin(&admin_token()).unwrap();
+    // No attach_sql_engine call.
+
+    let (status, body) = post_execute(state,
+        r#"{"sql":"SELECT 1"}"#).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "sql_engine_unavailable");
+}
