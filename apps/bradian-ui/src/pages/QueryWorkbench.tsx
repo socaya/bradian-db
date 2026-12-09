@@ -13,7 +13,8 @@ import { api, ApiError } from '@/api/client';
 import { Pill } from '@/components/Pill';
 import { FailedState } from '@/components/States';
 import type { QueryRequest, QueryResponse, ExplainPlan, ValueJson } from '@/api/types';
-import { executeSql, WireExecuteError } from '@/wire/client';
+import { cancelRequest, executeSql, WireExecuteError } from '@/wire/client';
+import { useRef } from 'react';
 import { renderCell as renderWireCell } from '@/wire/types';
 import type { WireExecuteResponse, WireRowSet } from '@/wire/types';
 
@@ -144,6 +145,10 @@ function DslPanel() {
 function SqlPanel() {
   const [source, setSource] = useState(SAMPLE_SQL);
   const [deadlineText, setDeadlineText] = useState('');
+  // Request id of the currently-running SQL, if any.
+  // Kept in a ref so the Cancel button can read it
+  // without re-rendering mid-flight.
+  const inflightId = useRef<string | null>(null);
 
   const run = useMutation<WireExecuteResponse, Error, void>({
     mutationFn: async () => {
@@ -153,11 +158,25 @@ function SqlPanel() {
       if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs <= 0)) {
         throw new Error('deadline_ms must be a positive integer');
       }
-      return executeSql(source, { deadlineMs });
+      // Generate a per-run id so the Cancel button
+      // (ADR 0394) can target this specific scan.
+      // crypto.randomUUID is available in every
+      // browser we support.
+      const requestId = crypto.randomUUID();
+      inflightId.current = requestId;
+      try {
+        return await executeSql(source, { deadlineMs, requestId });
+      } finally {
+        inflightId.current = null;
+      }
     },
   });
 
   const onRun = () => run.mutate();
+  const onCancel = () => {
+    const id = inflightId.current;
+    if (id) void cancelRequest(id).catch(() => {});
+  };
 
   return (
     <>
@@ -172,6 +191,11 @@ function SqlPanel() {
               value={deadlineText}
               onChange={(e) => setDeadlineText(e.target.value)}
             />
+            {run.isPending && (
+              <button className="btn" onClick={onCancel}>
+                Cancel
+              </button>
+            )}
             <button className="btn primary" onClick={onRun} disabled={run.isPending}>
               {run.isPending ? 'Running…' : 'Run'}
             </button>

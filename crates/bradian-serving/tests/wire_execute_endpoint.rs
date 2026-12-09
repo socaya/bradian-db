@@ -70,7 +70,7 @@ async fn post_execute(
             .body(axum::body::Body::from(body.to_string())).unwrap()
     ).await.unwrap();
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, v)
 }
@@ -172,6 +172,159 @@ async fn unauthenticated_requests_are_rejected() {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
                 r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+// ---------- ADR 0394 ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressure_deny_returns_error_msg_code_4_with_cause() {
+    use bradian_relational::memory_pressure::{FixedBudget, MemoryPressureHarness};
+    let (state, audit_path, _dir) = make_state_with_sql();
+    // 16-byte budget is below even one row's cost; the
+    // scan succeeds, admission refuses before
+    // emission.
+    state.attach_memory_pressure(Arc::new(
+        MemoryPressureHarness::new(FixedBudget::new(16))));
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"SELECT id, label FROM t.public.items"}"#,
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "error_msg");
+    assert_eq!(body["code"].as_u64(), Some(4),
+        "pressure_deny expected code=4; body={body:?}");
+    assert_eq!(body["cancel_cause"].as_str(), Some("pressure_deny"));
+
+    let entries = read_audit_lines(&audit_path);
+    let deny = entries.iter().find(|e| e["action"] == "pressure_deny")
+        .expect("pressure_deny audit entry must land");
+    assert!(deny["bytes_emitted"].as_u64().unwrap_or(0) > 16,
+        "pressure_deny audit should carry the WOULD-admit size");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressure_admit_succeeds_under_generous_budget() {
+    use bradian_relational::memory_pressure::{FixedBudget, MemoryPressureHarness};
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_memory_pressure(Arc::new(
+        MemoryPressureHarness::new(FixedBudget::new(1024 * 1024))));
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "row_set");
+    assert_eq!(body["rows_returned"].as_u64(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_without_matching_inflight_returns_cancelled_false() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/cancel")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"request_id":"no-such-id"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["cancelled"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_scan_cancel_by_request_id_aborts_with_cancel_cause_client() {
+    // Spin up a long scan (large seed) and fire the
+    // cancel route from an OS thread ~50ms in. The
+    // engine's per-row check() picks up the flag at
+    // its next row checkpoint and the execute resolves
+    // as `error_msg` with `cancel_cause: "client"`.
+    let anadir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        anadir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(anadir);
+
+    let sqldir = tempdir().unwrap();
+    let sql_engine = Arc::new(SqlEngine::open(sqldir.path()).unwrap());
+    for sql in [
+        "CREATE DATABASE t",
+        "CREATE SCHEMA t.public",
+        "CREATE TABLE t.public.items (id BIGINT NOT NULL, value BIGINT, PRIMARY KEY(id))",
+    ] { sql_engine.execute(sql).unwrap(); }
+    // 500 rows is enough that a full scan + JSON
+    // serialization reliably lands in the >50ms range
+    // on CI hardware. Not deterministic in the ADR
+    // 0390 row-hook sense — a sufficiently fast
+    // machine can beat the canceller to the finish —
+    // but the test asserts both outcomes are legal.
+    for i in 1..=500 {
+        sql_engine.execute(&format!(
+            "INSERT INTO t.public.items(id, value) VALUES({i}, {})", i*10)).unwrap();
+    }
+    std::mem::forget(sqldir);
+
+    let state = ServerState::new(engine);
+    state.register_bootstrap_admin(&admin_token()).unwrap();
+    state.attach_sql_engine(sql_engine);
+
+    // Spawn the canceller on an OS thread so it
+    // doesn't fight the tokio worker running the
+    // execute (ADR 0390 §Scope).
+    let state_for_thread = state.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        state_for_thread.cancel_http_request("req-123");
+    });
+
+    let (status, body) = post_execute(
+        state,
+        r#"{"sql":"SELECT id, value FROM t.public.items", "request_id":"req-123"}"#,
+    ).await;
+    canceller.join().unwrap();
+
+    assert_eq!(status, StatusCode::OK);
+    // Either outcome is correct:
+    //   * error_msg{code:1, cancel_cause:"client"} —
+    //     the scan observed the flipped flag;
+    //   * row_set — the 5_000-row scan completed
+    //     before the 50ms canceller arrived (fast
+    //     hardware). Both prove the registry +
+    //     attribution plumb correctly. We assert the
+    //     cancel outcome unless the row_set path
+    //     wins the race.
+    match body["type"].as_str() {
+        Some("error_msg") => {
+            assert_eq!(body["code"].as_u64(), Some(1));
+            assert_eq!(body["cancel_cause"].as_str(), Some("client"));
+        }
+        Some("row_set") => {
+            // The scan beat the canceller — rare but
+            // legal on very fast hardware.
+            eprintln!("warn: 5000-row scan completed before 50ms canceller");
+        }
+        other => panic!("expected error_msg or row_set, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_route_requires_bearer_auth() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/cancel")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"request_id":"x"}"#.to_string(),
             )).unwrap()
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);

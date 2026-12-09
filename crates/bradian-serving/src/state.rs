@@ -55,6 +55,30 @@ pub struct ServerState {
     /// wire handler writes to so both paths produce a
     /// single JSONL.
     pub audit: RwLock<Option<Arc<bradian_security::AuditLog>>>,
+    /// ADR 0394 — optional memory-pressure harness
+    /// consulted on every `RowSet` emission from the
+    /// HTTP SQL bridge. Same semantics as ADR 0337 on
+    /// the TCP wire path. When set, the handler calls
+    /// `admit(bytes)` before returning a row set; a
+    /// refusal reports `code: 4` with
+    /// `cancel_cause: "pressure_deny"` and writes a
+    /// `pressure_deny` audit entry carrying the
+    /// would-be payload size. `None` preserves the
+    /// pre-0394 behaviour (admit everything).
+    pub memory_pressure: RwLock<Option<
+        Arc<bradian_relational::memory_pressure::MemoryPressureHarness>>>,
+    /// ADR 0394 — per-request cancel-in-flight registry.
+    /// The HTTP SQL bridge handler accepts an optional
+    /// client-generated `request_id` on every execute
+    /// and registers its shared cancel flag here for
+    /// the duration of the scan. `POST /api/wire/v1/cancel`
+    /// looks up the id and flips the flag; the engine
+    /// aborts at the next row-metering checkpoint with
+    /// `cancel_cause: "client"`. The registry is
+    /// cleared on scan completion so an id is reusable
+    /// after the response returns.
+    pub inflight_requests: parking_lot::Mutex<
+        HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -66,6 +90,8 @@ impl std::fmt::Debug for ServerState {
             .field("audit_log_path",     &self.audit_log_path.read())
             .field("sql_engine_attached", &self.sql_engine.read().is_some())
             .field("audit_attached",     &self.audit.read().is_some())
+            .field("memory_pressure_attached", &self.memory_pressure.read().is_some())
+            .field("inflight_requests",  &self.inflight_requests.lock().len())
             .finish()
     }
 }
@@ -107,7 +133,36 @@ impl ServerState {
             audit_log_path: RwLock::new(None),
             sql_engine: RwLock::new(None),
             audit: RwLock::new(None),
+            memory_pressure: RwLock::new(None),
+            inflight_requests: parking_lot::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// ADR 0394 — install the memory-pressure harness
+    /// the HTTP SQL bridge admits row-set emissions
+    /// against. Mirrors `WireServer::with_memory_pressure`
+    /// on the TCP path. Overwrites any previously-
+    /// installed harness.
+    pub fn attach_memory_pressure(
+        &self,
+        harness: Arc<bradian_relational::memory_pressure::MemoryPressureHarness>,
+    ) {
+        *self.memory_pressure.write() = Some(harness);
+    }
+
+    /// ADR 0394 — cancel an in-flight HTTP SQL
+    /// execution by its client-supplied `request_id`.
+    /// Returns `true` if the id was registered and the
+    /// flag was flipped, `false` if the id has no
+    /// in-flight scan. The scan aborts at its next
+    /// row-metering checkpoint; the response carries
+    /// `cancel_cause: "client"`.
+    pub fn cancel_http_request(&self, request_id: &str) -> bool {
+        let g = self.inflight_requests.lock();
+        if let Some(flag) = g.get(request_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        } else { false }
     }
 
     /// ADR 0393 — install the shared `SqlEngine` the HTTP

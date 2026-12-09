@@ -52,6 +52,12 @@ pub fn api_router(state: SharedState) -> Router {
         // response mirrors `WireMessage::RowSet /
         // Command / ErrorMsg` as JSON.
         .route("/api/wire/v1/execute", post(wire_execute))
+        // ADR 0394 — cancel an in-flight execute by the
+        // request_id the client supplied on the Execute
+        // POST. Admin-only (bootstrap-admin bearer);
+        // the scan aborts at the next row-metering
+        // checkpoint.
+        .route("/api/wire/v1/cancel", post(wire_cancel))
         .merge(crate::dhis2_compat::dhis2_routes())
         // Protect every analytical and DHIS2 endpoint before applying the public health route.
         .route_layer(middleware::from_fn_with_state(
@@ -226,6 +232,39 @@ pub struct WireExecuteRequest {
     /// `Cancelled` at its next row-metering checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// ADR 0394 — client-generated cancel handle. When
+    /// present, the handler registers the scan's shared
+    /// cancel flag under this id in the server-side
+    /// `inflight_requests` registry for the duration of
+    /// the scan. A separate `POST /api/wire/v1/cancel`
+    /// with the same id flips the flag; the scan
+    /// aborts at the next row checkpoint with
+    /// `cancel_cause: "client"`. Absence disables the
+    /// cancel route for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireCancelRequest {
+    pub request_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WireCancelResponse {
+    /// `true` when the id was registered and the flag
+    /// was flipped; `false` when no scan is in flight
+    /// under this id (never started, already completed,
+    /// or a typo).
+    pub cancelled: bool,
+}
+
+async fn wire_cancel(
+    State(state): State<SharedState>,
+    Json(req): Json<WireCancelRequest>,
+) -> Json<WireCancelResponse> {
+    let cancelled = state.cancel_http_request(&req.request_id);
+    Json(WireCancelResponse { cancelled })
 }
 
 /// Response body for `POST /api/wire/v1/execute`.
@@ -288,12 +327,46 @@ async fn wire_execute(
     };
     let audit = state.audit.read().clone();
     let deadline_ms = req.deadline_ms;
+    let request_id = req.request_id.clone();
     let sql = req.sql;
 
     // ADR 0351 — shared cancel flag the deadline
     // watcher flips. Same shape the wire handler uses.
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_cause = Arc::new(parking_lot::Mutex::new(None::<String>));
+
+    // ADR 0394 — register the cancel flag under the
+    // client-supplied request_id so a sibling POST to
+    // /api/wire/v1/cancel can flip it. Scope the
+    // registration to this handler's lifetime via a
+    // Drop guard so a panic/abort doesn't leak the
+    // entry.
+    struct InflightGuard<'a> {
+        state: &'a SharedState,
+        id: Option<String>,
+    }
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                self.state.inflight_requests.lock().remove(&id);
+            }
+        }
+    }
+    let _inflight = if let Some(id) = &request_id {
+        // Set cancel_cause="client" lazily — the cancel
+        // route flips the flag directly, so when the
+        // scan returns Cancelled we need to decide if
+        // the deadline watcher or the cancel route got
+        // there first. Deadline watcher writes "deadline"
+        // into cancel_cause. If the flag was flipped
+        // externally without a cause write, it's a
+        // client cancel.
+        state.inflight_requests.lock()
+            .insert(id.clone(), cancel_flag.clone());
+        InflightGuard { state: &state, id: Some(id.clone()) }
+    } else {
+        InflightGuard { state: &state, id: None }
+    };
 
     let completed = Arc::new(AtomicBool::new(false));
     let deadline_task = deadline_ms.map(|ms| {
@@ -330,10 +403,20 @@ async fn wire_execute(
     completed.store(true, Ordering::SeqCst);
     if let Some(t) = deadline_task { t.abort(); }
 
+    // ADR 0394 — if the flag was flipped but no cause
+    // was recorded, the cancel route (not the
+    // deadline watcher) did it; attribute to "client".
+    {
+        let mut cause = cancel_cause.lock();
+        if cause.is_none() && cancel_flag.load(Ordering::SeqCst) {
+            *cause = Some("client".into());
+        }
+    }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = "bootstrap-admin".to_string();
     let target = audit_target_of(&sql);
 
+    let memory_pressure = state.memory_pressure.read().clone();
     let response = match result {
         Ok(SqlResultSet::Rows { columns, rows, column_types: engine_types }) => {
             let rows: Vec<Vec<crate::wire::WireValue>> = rows.into_iter()
@@ -352,6 +435,49 @@ async fn wire_execute(
                 } else {
                     crate::wire::infer_column_types_pub(&columns, &rows)
                 };
+            // ADR 0394 — gate the row set against the
+            // optional memory-pressure harness before
+            // returning. Mirrors ADR 0337 on the TCP
+            // wire path. Refusal → ErrorMsg{code:4}
+            // with cancel_cause="pressure_deny" and a
+            // pressure_deny audit entry. Successful
+            // admit's guard is held until the response
+            // is serialized and released on drop.
+            let _pressure_guard = match memory_pressure.as_ref() {
+                None => None,
+                Some(h) => match h.admit(bytes_emitted as usize) {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        if let Some(log) = &audit {
+                            let _ = log.record(&bradian_security::AuditEntry {
+                                timestamp_ms: now_ms(),
+                                principal_id: principal_id.clone(),
+                                action: "pressure_deny".into(),
+                                target: target.clone(),
+                                plan_fingerprint: None,
+                                detail: Some(truncate_sql(&sql)),
+                                duration_ms: Some(duration_ms),
+                                duration_us: Some(duration_us),
+                                rows_returned: None,
+                                affected_rows: None,
+                                bytes_emitted: Some(bytes_emitted),
+                                bytes_by_type: None,
+                                cells_by_type: None,
+                                deadline_ms,
+                                cancel_cause: Some("pressure_deny".into()),
+                            });
+                        }
+                        return Ok(Json(WireExecuteResponse::ErrorMsg {
+                            code: 4,
+                            message: msg,
+                            duration_ms, duration_us,
+                            deadline_ms,
+                            cancel_cause: Some("pressure_deny".into()),
+                        }));
+                    }
+                },
+            };
             if let Some(log) = &audit {
                 let _ = log.record(&bradian_security::AuditEntry {
                     timestamp_ms: now_ms(),

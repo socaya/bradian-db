@@ -25,6 +25,12 @@ export class WireExecuteError extends Error {
 
 export interface ExecuteOptions {
   deadlineMs?: number;
+  /// ADR 0394 — client-generated cancel handle. Pass
+  /// a unique id with the execute to allow a sibling
+  /// `cancelRequest(id)` call to flip the shared
+  /// cancel flag mid-scan. Any string works; a crypto
+  /// UUID is a good default (`crypto.randomUUID()`).
+  requestId?: string;
   signal?: AbortSignal;
 }
 
@@ -34,6 +40,7 @@ export async function executeSql(
   const body = JSON.stringify({
     sql,
     deadline_ms: opts.deadlineMs,
+    request_id: opts.requestId,
   });
   const res = await fetch('/api/wire/v1/execute', {
     method: 'POST',
@@ -56,6 +63,27 @@ export async function executeSql(
   return (await res.json()) as WireExecuteResponse;
 }
 
+/// ADR 0394 — cancel an in-flight `executeSql` by the
+/// `requestId` it was started with. Returns `true` if
+/// the id was still registered (scan not yet
+/// complete); `false` when no in-flight scan matches.
+/// The scan aborts at its next row-metering
+/// checkpoint; the original `executeSql` resolves with
+/// an `error_msg` carrying `cancel_cause: "client"`.
+export async function cancelRequest(requestId: string): Promise<boolean> {
+  const res = await fetch('/api/wire/v1/cancel', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ request_id: requestId }),
+  });
+  if (!res.ok) {
+    throw new WireExecuteError(res.status, 'http_' + res.status, res.statusText);
+  }
+  const body = (await res.json()) as { cancelled: boolean };
+  return body.cancelled;
+}
+
 export const wire = {
   executeSql,
+  cancelRequest,
 };
