@@ -24,7 +24,7 @@ export function ReconciliationPage() {
         </p>
       </div>
 
-      <ReadOnlyBanner />
+      <ReadOnlyBanner cli="`bradian-admin` reconcile subcommands and the server's /sync HTTP route" />
 
       {SITES.length === 0 ? (
         <EmptyState
