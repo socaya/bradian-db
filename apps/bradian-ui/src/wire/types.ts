@@ -38,6 +38,10 @@ export interface WireRowSet {
   bytes_emitted: number;
   duration_ms: number;
   duration_us: number;
+  /// ADR 0398 — microseconds inside the engine.
+  /// `duration_us - phase_engine_us` is the
+  /// serialize + handler overhead.
+  phase_engine_us: number;
   deadline_ms?: number;
   cancel_cause?: string;
 }
@@ -47,6 +51,7 @@ export interface WireCommand {
   affected: number;
   duration_ms: number;
   duration_us: number;
+  phase_engine_us: number;
   deadline_ms?: number;
 }
 
@@ -56,6 +61,7 @@ export interface WireErrorMsg {
   message: string;
   duration_ms: number;
   duration_us: number;
+  phase_engine_us: number;
   deadline_ms?: number;
   cancel_cause?: string;
 }
@@ -91,6 +97,7 @@ export interface WireStreamEnd {
   bytes_emitted: number;
   duration_ms: number;
   duration_us: number;
+  phase_engine_us: number;
   cancel_cause?: string;
 }
 
@@ -99,6 +106,7 @@ export interface WireStreamCommand {
   affected: number;
   duration_ms: number;
   duration_us: number;
+  phase_engine_us: number;
   deadline_ms?: number;
 }
 
@@ -108,6 +116,7 @@ export interface WireStreamError {
   message: string;
   duration_ms: number;
   duration_us: number;
+  phase_engine_us: number;
   deadline_ms?: number;
   cancel_cause?: string;
 }

@@ -1705,6 +1705,10 @@ impl WireServer {
                 cells_by_type,
                 deadline_ms,
                 cancel_cause,
+                // ADR 0398 — phase breakdown is an
+                // HTTP-bridge concept; the TCP wire
+                // path doesn't populate it today.
+                phase_engine_us: None,
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the

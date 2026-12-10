@@ -147,6 +147,21 @@ pub struct AuditEntry {
     /// Absent on every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_cause: Option<String>,
+    /// ADR 0398 — microseconds the handler spent
+    /// INSIDE `SqlEngine::execute_with_control`
+    /// (parse + plan + scan + emit, lumped since
+    /// the engine doesn't yet expose finer phase
+    /// boundaries — that's a separate follow-up
+    /// from ADR 0354). Present on HTTP-bridge
+    /// Execute-path entries. `duration_us` is the
+    /// total handler wall-clock; subtracting
+    /// `phase_engine_us` yields the serialize +
+    /// handler-setup overhead, which operators
+    /// chasing "why is the response slow" can
+    /// compare against the engine time to see which
+    /// side dominates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_engine_us: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -205,7 +220,7 @@ mod tests {
             bytes_by_type: None,
             cells_by_type: None,
             deadline_ms: None,
-            cancel_cause: None,
+            cancel_cause: None, phase_engine_us: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -236,7 +251,7 @@ mod tests {
             bytes_by_type: None,
             cells_by_type: None,
             deadline_ms: None,
-            cancel_cause: None,
+            cancel_cause: None, phase_engine_us: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -253,7 +268,7 @@ mod tests {
             bytes_by_type: None,
             cells_by_type: None,
             deadline_ms: None,
-            cancel_cause: None,
+            cancel_cause: None, phase_engine_us: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -294,7 +309,7 @@ mod tests {
             bytes_by_type: None,
             cells_by_type: None,
             deadline_ms: None,
-            cancel_cause: None,
+            cancel_cause: None, phase_engine_us: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -311,7 +326,7 @@ mod tests {
             bytes_by_type: None,
             cells_by_type: None,
             deadline_ms: None,
-            cancel_cause: None,
+            cancel_cause: None, phase_engine_us: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();

@@ -461,6 +461,9 @@ function WireResultPane({ result }: { result: WireExecuteResponse }) {
 }
 
 function WireRowSetPane({ rows: result }: { rows: WireRowSet }) {
+  const overhead = Math.max(0, result.duration_us - result.phase_engine_us);
+  const phaseTitle = `engine ${formatDuration(result.phase_engine_us)} + ` +
+                     `handler/serialize ${formatDuration(overhead)}`;
   return (
     <section className="panel">
       <div className="panel-head">
@@ -469,7 +472,9 @@ function WireRowSetPane({ rows: result }: { rows: WireRowSet }) {
           <Pill tone="ok">rows</Pill>
           <span className="mono" style={{ fontSize: 'var(--fs-12)' }}>
             {result.rows_returned} rows · {formatBytes(result.bytes_emitted)} ·{' '}
-            {formatDuration(result.duration_us)}
+            <span title={phaseTitle} style={{ textDecoration: 'underline dotted' }}>
+              {formatDuration(result.duration_us)}
+            </span>
             {result.deadline_ms !== undefined && (
               <> · deadline {result.deadline_ms}ms</>
             )}

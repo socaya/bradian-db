@@ -385,6 +385,10 @@ pub enum WireExecuteResponse {
         bytes_emitted: u64,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside
+        /// `SqlEngine::execute_with_control`
+        /// (subset of `duration_us`).
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,6 +398,8 @@ pub enum WireExecuteResponse {
         affected: u64,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside the engine.
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
     },
@@ -402,6 +408,10 @@ pub enum WireExecuteResponse {
         message: String,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside the engine;
+        /// 0 for errors fired before the engine ran
+        /// (e.g. pressure_deny with no result set).
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -489,6 +499,11 @@ async fn wire_execute(
     // doesn't tie up a tokio worker.
     let engine_for_blocking = engine.clone();
     let sql_for_blocking = sql.clone();
+    // ADR 0398 — measure the engine-only phase around
+    // execute_with_control. Doesn't include handler
+    // setup (ScanControl build, inflight registration)
+    // or response serialization.
+    let engine_start = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         engine_for_blocking.execute_with_control(&sql_for_blocking, &control)
     }).await
@@ -497,6 +512,7 @@ async fn wire_execute(
           body: crate::error::ApiError::new("wire_execute_panic",
               "wire_execute task panicked"),
       })?;
+    let phase_engine_us = engine_start.elapsed().as_micros() as u64;
     let elapsed = start.elapsed();
     let duration_ms = elapsed.as_millis() as u64;
     let duration_us = elapsed.as_micros() as u64;
@@ -566,6 +582,7 @@ async fn wire_execute(
                                 cells_by_type: None,
                                 deadline_ms,
                                 cancel_cause: Some("pressure_deny".into()),
+                            phase_engine_us: Some(phase_engine_us),
                             });
                         }
                         return Ok(Json(WireExecuteResponse::ErrorMsg {
@@ -574,6 +591,7 @@ async fn wire_execute(
                             duration_ms, duration_us,
                             deadline_ms,
                             cancel_cause: Some("pressure_deny".into()),
+                phase_engine_us,
                         }));
                     }
                 },
@@ -595,6 +613,7 @@ async fn wire_execute(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: None,
+                            phase_engine_us: Some(phase_engine_us),
                 });
             }
             WireExecuteResponse::RowSet {
@@ -602,6 +621,7 @@ async fn wire_execute(
                 rows_returned, bytes_emitted,
                 duration_ms, duration_us,
                 deadline_ms, cancel_cause: None,
+                phase_engine_us,
             }
         }
         Ok(SqlResultSet::Command { affected }) => {
@@ -622,10 +642,12 @@ async fn wire_execute(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: None,
+                            phase_engine_us: Some(phase_engine_us),
                 });
             }
             WireExecuteResponse::Command {
                 affected, duration_ms, duration_us, deadline_ms,
+                phase_engine_us,
             }
         }
         Err(e) => {
@@ -652,12 +674,14 @@ async fn wire_execute(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: cause.clone(),
+                    phase_engine_us: Some(phase_engine_us),
                 });
             }
             WireExecuteResponse::ErrorMsg {
                 code: if cause.as_deref() == Some("deadline") { 5 } else { 1 },
                 message,
                 duration_ms, duration_us,
+                phase_engine_us,
                 deadline_ms, cancel_cause: cause,
             }
         }
@@ -689,6 +713,8 @@ pub enum WireStreamFrame {
         bytes_emitted: u64,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside the engine.
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         cancel_cause: Option<String>,
     },
@@ -699,6 +725,8 @@ pub enum WireStreamFrame {
         affected: u64,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside the engine.
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
     },
@@ -707,6 +735,8 @@ pub enum WireStreamFrame {
         message: String,
         duration_ms: u64,
         duration_us: u64,
+        /// ADR 0398 — microseconds inside the engine.
+        phase_engine_us: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -765,6 +795,9 @@ async fn wire_stream(
         ::with_shared_cancel(cancel_flag.clone());
     let engine_for_blocking = engine.clone();
     let sql_for_blocking = sql.clone();
+    // ADR 0398 — engine-phase timer around
+    // execute_with_control.
+    let engine_start = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         engine_for_blocking.execute_with_control(&sql_for_blocking, &control)
     }).await
@@ -773,6 +806,7 @@ async fn wire_stream(
           body: crate::error::ApiError::new("wire_stream_panic",
               "wire_stream task panicked"),
       })?;
+    let phase_engine_us = engine_start.elapsed().as_micros() as u64;
     let elapsed = start.elapsed();
     let duration_ms = elapsed.as_millis() as u64;
     let duration_us = elapsed.as_micros() as u64;
@@ -848,6 +882,7 @@ async fn wire_stream(
                             cells_by_type: None,
                             deadline_ms,
                             cancel_cause: Some("pressure_deny".into()),
+                            phase_engine_us: Some(phase_engine_us),
                         });
                     }
                     push(&mut body, &WireStreamFrame::Error {
@@ -856,6 +891,7 @@ async fn wire_stream(
                         duration_ms, duration_us,
                         deadline_ms,
                         cancel_cause: Some("pressure_deny".into()),
+                phase_engine_us,
                     });
                     return Ok(ndjson_response(body));
                 }
@@ -872,6 +908,7 @@ async fn wire_stream(
                 rows_returned, bytes_emitted,
                 duration_ms, duration_us,
                 cancel_cause: None,
+                phase_engine_us,
             });
             if let Some(log) = &audit {
                 let _ = log.record(&bradian_security::AuditEntry {
@@ -890,12 +927,14 @@ async fn wire_stream(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: None,
+                            phase_engine_us: Some(phase_engine_us),
                 });
             }
         }
         Ok(SqlResultSet::Command { affected }) => {
             push(&mut body, &WireStreamFrame::Command {
                 affected, duration_ms, duration_us, deadline_ms,
+                phase_engine_us,
             });
             if let Some(log) = &audit {
                 let _ = log.record(&bradian_security::AuditEntry {
@@ -914,6 +953,7 @@ async fn wire_stream(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: None,
+                            phase_engine_us: Some(phase_engine_us),
                 });
             }
         }
@@ -937,12 +977,14 @@ async fn wire_stream(
                     cells_by_type: None,
                     deadline_ms,
                     cancel_cause: cause.clone(),
+                    phase_engine_us: Some(phase_engine_us),
                 });
             }
             push(&mut body, &WireStreamFrame::Error {
                 code: if cause.as_deref() == Some("deadline") { 5 } else { 1 },
                 message,
                 duration_ms, duration_us,
+                phase_engine_us,
                 deadline_ms, cancel_cause: cause,
             });
         }

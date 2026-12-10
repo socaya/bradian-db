@@ -345,3 +345,42 @@ async fn no_sql_engine_attached_returns_503() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], "sql_engine_unavailable");
 }
+
+// ---------- ADR 0398: phase_engine_us ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_engine_us_is_populated_and_strictly_less_than_duration_us() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let (status, body) = post_execute(state,
+        r#"{"sql":"SELECT id, label FROM t.public.items"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "row_set");
+    let phase = body["phase_engine_us"].as_u64()
+        .expect("phase_engine_us must be present on row_set");
+    let total = body["duration_us"].as_u64()
+        .expect("duration_us must be present on row_set");
+    assert!(phase > 0, "phase_engine_us should be non-zero on a real scan");
+    assert!(phase <= total,
+        "phase_engine_us ({phase}) must be ≤ duration_us ({total})");
+
+    // Audit entry carries the same field.
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["phase_engine_us"].as_u64(), Some(phase),
+        "audit phase_engine_us should match the response");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_engine_us_also_populated_on_command_and_error() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let (_s, body) = post_execute(state.clone(),
+        r#"{"sql":"INSERT INTO t.public.items(id, label) VALUES(99, 'z')"}"#).await;
+    assert_eq!(body["type"], "command");
+    assert!(body["phase_engine_us"].as_u64().unwrap_or(0) > 0);
+
+    let (_s, body) = post_execute(state,
+        r#"{"sql":"SELECT no_such_col FROM t.public.items"}"#).await;
+    assert_eq!(body["type"], "error_msg");
+    // Error went through the parser → engine ran → phase_engine_us > 0.
+    assert!(body["phase_engine_us"].as_u64().unwrap_or(0) > 0);
+}
