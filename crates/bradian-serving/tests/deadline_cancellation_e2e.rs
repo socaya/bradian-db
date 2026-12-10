@@ -34,7 +34,7 @@
 //!         cancellation-test-hooks --test
 //!         deadline_cancellation_e2e
 
-#![cfg(feature = "cancellation-test-hooks")]
+#![cfg(all(feature = "cancellation-test-hooks", feature = "test-helpers"))]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -251,4 +251,100 @@ async fn comfortable_deadline_completes_and_audits_deadline_ms() {
         .find(|e| e["action"] == "execute_rows")
         .expect("execute_rows entry should be present");
     assert_eq!(rows_entry["deadline_ms"].as_u64(), Some(10_000));
+}
+
+// ---------- ADR 0403: statement-scoped cancel preserves the session ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statement_cancel_from_os_thread_lets_session_run_another_execute() {
+    // Mirrors admin_cancel_fires_mid_scan but uses a
+    // DEADLINE-cause flip instead of admin. After the
+    // cancel lands the session MUST accept a fresh
+    // Execute — ADR 0403 statement-scoped cancel.
+    //
+    // We can't use the ADR 0357 deadline watcher
+    // because its tokio task doesn't fire while the
+    // worker is sync-blocked in execute_with_control
+    // (ADR 0390 §Scope). Instead we spawn an OS
+    // thread that reaches into the session registry
+    // and flips the flag with cause="deadline"
+    // ourselves — same end state the ADR 0357
+    // watcher aims for.
+    let (_dir, engine) = seed(50);
+    let logdir = tempdir().unwrap();
+    let log_path = logdir.path().join("audit.log");
+    let audit = Arc::new(AuditLog::open(log_path.clone()).unwrap());
+    let server = WireServer::new(engine)
+        .with_audit_log(audit)
+        .with_row_hook(|_idx| std::thread::sleep(Duration::from_millis(20)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // `serve_one` only handles ONE connection. For a
+    // post-cancel follow-up Execute we need to serve
+    // multiple frames on the SAME connection — which
+    // serve_one does once accepted. So a single
+    // serve_one is fine.
+    let server_handle = tokio::spawn({
+        let s = server.clone();
+        async move { s.serve_one(&listener).await }
+    });
+
+    let mut client = WireClient::connect(addr, "alice").await.unwrap();
+    let session_id = client.session();
+
+    // OS-thread deadline flip at ~50ms into the slow
+    // scan.
+    let server_for_thread = server.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        server_for_thread.cancel_session_with_cause_for_test(session_id, 3 /* deadline */);
+    });
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.execute("SELECT id, value FROM t.public.items"),
+    ).await.expect("test must complete within 10s").unwrap();
+    canceller.join().unwrap();
+
+    // The cancelled scan surfaces as either an
+    // ErrorMsg(1) via execute_error OR an
+    // ErrorMsg(5) via the top-of-loop check that
+    // fired BEFORE the reset; both are legal.
+    match reply {
+        WireMessage::ErrorMsg { code, .. } => {
+            assert!(code == 1 || code == 5,
+                "expected ErrorMsg code 1 or 5, got {code}");
+        }
+        other => panic!("expected ErrorMsg, got {other:?}"),
+    }
+
+    // Statement-scoped claim: the session is STILL
+    // ALIVE. A second Execute on the same
+    // connection must succeed.
+    let follow_up = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.execute("SELECT id FROM t.public.items WHERE id = 1"),
+    ).await.expect("follow-up must complete within 10s").unwrap();
+    match follow_up {
+        WireMessage::RowSet { rows, .. } => {
+            assert_eq!(rows.len(), 1,
+                "follow-up Execute should return the id=1 row");
+        }
+        other => panic!("expected RowSet on follow-up, got {other:?}"),
+    }
+    client.bye().await.unwrap();
+    let _ = server_handle.await.unwrap();
+
+    let entries = read_audit(&log_path);
+    let has_statement_cancel = entries.iter().any(|e|
+        e["action"] == "statement_cancel"
+        && e.get("cancel_cause").and_then(|v| v.as_str()) == Some("deadline"));
+    assert!(has_statement_cancel,
+        "expected a statement_cancel audit entry with cancel_cause=deadline; \
+         got {entries:#?}");
+    let has_session_cancel = entries.iter().any(|e|
+        e["action"] == "session_cancel");
+    assert!(!has_session_cancel,
+        "statement-scoped cancel must NOT produce a session_cancel entry; \
+         entries={entries:#?}");
 }

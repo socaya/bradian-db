@@ -699,6 +699,14 @@ impl CancelHandle {
             _ => "unknown",
         }
     }
+    /// ADR 0403 — clear both flag and cause so the
+    /// session can keep accepting Executes after a
+    /// statement-scoped cancel (today only the
+    /// deadline path exercises this).
+    pub(crate) fn reset(&self) {
+        self.cause.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// ADR 0365 — collapse the ADR 0357 deadline-watcher
@@ -1061,6 +1069,24 @@ impl WireServer {
         } else { false }
     }
 
+    /// ADR 0403 — test-only entry point: flip a
+    /// session's cancel flag with an arbitrary cause
+    /// code (1 admin, 2 client, 3 deadline). Needed
+    /// by the ADR 0403 statement-scoped-cancel test
+    /// because the ADR 0357 deadline watcher's tokio
+    /// task doesn't reliably fire while the handler
+    /// worker is sync-blocked in
+    /// `execute_with_control` (ADR 0390 §Scope).
+    /// Feature-gated so production builds can't
+    /// forge an arbitrary cause from outside the
+    /// crate.
+    #[cfg(feature = "test-helpers")]
+    pub fn cancel_session_with_cause_for_test(
+        &self, session: u64, cause: u8,
+    ) -> bool {
+        self.cancel_session_with_cause(session, cause)
+    }
+
     /// ADR 0346 — observe whether a session's
     /// cancellation flag has been set. Useful for admin
     /// tooling; the handler's loop uses the Arc flag
@@ -1349,6 +1375,26 @@ impl WireServer {
 
         loop {
             if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let cause = state_for_cause.cancel.cause_str();
+                // ADR 0403 — statement-scoped cancel.
+                // A deadline-fired cancel targets the
+                // just-completed Execute, not the
+                // whole session. The exec_error branch
+                // already told the client; here we
+                // reset the flag + cause and keep
+                // reading. Admin / client cancels keep
+                // the ADR 0346 session-ending
+                // semantics.
+                if cause == "deadline" {
+                    state_for_cause.cancel.reset();
+                    self.audit_record(&who, WireAuditFields {
+                        action: "statement_cancel",
+                        target: format!("session={session}"),
+                        cancel_cause: Some("deadline".into()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let _ = write_frame(&mut stream, &WireMessage::ErrorMsg {
                     code: 5,
                     message: format!("session {session} cancelled"),
@@ -1360,7 +1406,7 @@ impl WireServer {
                 self.audit_record(&who, WireAuditFields {
                     action: "session_cancel",
                     target: format!("session={session}"),
-                    cancel_cause: Some(state_for_cause.cancel.cause_str().to_string()),
+                    cancel_cause: Some(cause.to_string()),
                     ..Default::default()
                 });
                 return Ok(());
