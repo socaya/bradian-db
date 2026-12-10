@@ -107,6 +107,10 @@ export const api = {
   // ADR 0397 — `after_ms` is the forward cursor;
   // pass the previous response's `newest_ms` to
   // load newer entries.
+  // ADR 0401 — `before` / `after` are opaque
+  // base64url cursors (collision-safe across
+  // entries sharing a millisecond). Prefer these
+  // over the ms-only variants.
   auditTail: (
     limit = 100,
     filters: {
@@ -115,6 +119,8 @@ export const api = {
       since_ms?: number;
       before_ms?: number;
       after_ms?: number;
+      before?: string;
+      after?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -124,6 +130,8 @@ export const api = {
     if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
     if (filters.before_ms !== undefined) params.set('before_ms', String(filters.before_ms));
     if (filters.after_ms !== undefined) params.set('after_ms', String(filters.after_ms));
+    if (filters.before) params.set('before', filters.before);
+    if (filters.after) params.set('after', filters.after);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

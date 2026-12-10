@@ -208,4 +208,10 @@ export interface AuditTailResponse {
   /// dropped matching entries at either end
   /// (there's more available beyond the window).
   has_more: boolean;
+  /// ADR 0401 — opaque base64url cursor for the
+  /// FIRST entry; pass as `before` to walk older.
+  oldest_cursor?: string;
+  /// ADR 0401 — opaque base64url cursor for the
+  /// LAST entry; pass as `after` to walk newer.
+  newest_cursor?: string;
 }

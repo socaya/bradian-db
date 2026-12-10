@@ -137,6 +137,19 @@ pub struct AuditTailParams {
     /// `before_ms` produces a bounded range; the
     /// handler still keeps the first `limit`.
     pub after_ms: Option<i64>,
+    /// ADR 0401 — opaque backward cursor
+    /// (base64url-encoded `ts_ms:byte_offset`
+    /// tuple). Stricter than `before_ms`: entries
+    /// are ordered by `(timestamp_ms,
+    /// line_byte_offset)`, so two entries written
+    /// in the same millisecond page without
+    /// collision. Prefer `before` over `before_ms`
+    /// when iterating; the response's
+    /// `oldest_cursor` is the token to pass back.
+    pub before: Option<String>,
+    /// ADR 0401 — opaque forward cursor (same
+    /// shape as `before`). Prefer over `after_ms`.
+    pub after: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -172,6 +185,20 @@ pub struct AuditTailResponse {
     /// result (modulo appends after the read
     /// started).
     pub has_more: bool,
+    /// ADR 0401 — opaque backward cursor matching
+    /// the FIRST entry in `entries`. `None` on an
+    /// empty window. Pass back as `before` on the
+    /// next "load older" request for collision-safe
+    /// pagination through entries that share a
+    /// millisecond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_cursor: Option<String>,
+    /// ADR 0401 — opaque forward cursor matching
+    /// the LAST entry in `entries`. `None` on an
+    /// empty window. Pass back as `after` on the
+    /// next "load newer" request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_cursor: Option<String>,
 }
 
 async fn audit_tail(
@@ -184,7 +211,30 @@ async fn audit_tail(
         return Ok(Json(AuditTailResponse {
             entries: Vec::new(), parse_errors: 0,
             oldest_ms: None, newest_ms: None, has_more: false,
+            oldest_cursor: None, newest_cursor: None,
         }));
+    };
+    // ADR 0401 — parse opaque cursors before
+    // building the filter bag. Malformed cursor →
+    // 400 so the caller sees the problem instead
+    // of silently getting the wrong page.
+    let before_cursor = match params.before.as_deref().map(decode_cursor) {
+        None       => None,
+        Some(Ok(c))  => Some(c),
+        Some(Err(e)) => return Err(ApiErrorResponse {
+            status: StatusCode::BAD_REQUEST,
+            body: crate::error::ApiError::new("audit_tail_bad_cursor",
+                format!("malformed `before` cursor: {e}")),
+        }),
+    };
+    let after_cursor = match params.after.as_deref().map(decode_cursor) {
+        None       => None,
+        Some(Ok(c))  => Some(c),
+        Some(Err(e)) => return Err(ApiErrorResponse {
+            status: StatusCode::BAD_REQUEST,
+            body: crate::error::ApiError::new("audit_tail_bad_cursor",
+                format!("malformed `after` cursor: {e}")),
+        }),
     };
     // ADR 0388 — fold filters into a single predicate
     // the tail helper applies to each parsed entry.
@@ -194,11 +244,14 @@ async fn audit_tail(
         since_ms:  params.since_ms,
         before_ms: params.before_ms,
         after_ms:  params.after_ms,
+        before_cursor,
+        after_cursor,
     };
-    // ADR 0397 — forward paging keeps the FIRST
+    // ADR 0397 + 0401 — forward paging (either
+    // after_ms or after cursor) keeps the FIRST
     // `limit` matching entries; default/backward
     // paging keeps the LAST `limit`.
-    let forward = filters.after_ms.is_some();
+    let forward = filters.after_ms.is_some() || filters.after_cursor.is_some();
     tokio::task::spawn_blocking(move || tail_audit(&path, limit, &filters, forward))
         .await
         .map_err(|_| ApiErrorResponse {
@@ -224,10 +277,46 @@ struct AuditTailFilters {
     since_ms:  Option<i64>,
     before_ms: Option<i64>,
     after_ms:  Option<i64>,
+    /// ADR 0401 — opaque cursor filters, stricter
+    /// than the ms-only variants. When present we
+    /// compare `(timestamp_ms, line_offset)` pairs.
+    before_cursor: Option<AuditCursor>,
+    after_cursor:  Option<AuditCursor>,
+}
+
+/// ADR 0401 — opaque pagination cursor. Encoded
+/// over the wire as base64url("{ts_ms}:{offset}");
+/// kept as a plain pair internally so the
+/// strict-less-than / strict-greater-than
+/// comparisons are straightforward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuditCursor {
+    ts_ms:  i64,
+    offset: u64,
+}
+
+fn encode_cursor(c: AuditCursor) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(format!("{}:{}", c.ts_ms, c.offset).as_bytes())
+}
+
+fn decode_cursor(s: &str) -> Result<AuditCursor, String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let bytes = URL_SAFE_NO_PAD.decode(s.as_bytes())
+        .map_err(|e| format!("not base64url: {e}"))?;
+    let decoded = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("not UTF-8: {e}"))?;
+    let (ts, off) = decoded.split_once(':')
+        .ok_or_else(|| "missing ':' separator".to_string())?;
+    let ts_ms: i64 = ts.parse().map_err(|e: std::num::ParseIntError|
+        format!("ts not an integer: {e}"))?;
+    let offset: u64 = off.parse().map_err(|e: std::num::ParseIntError|
+        format!("offset not an integer: {e}"))?;
+    Ok(AuditCursor { ts_ms, offset })
 }
 
 impl AuditTailFilters {
-    fn matches(&self, entry: &bradian_security::AuditEntry) -> bool {
+    fn matches(&self, entry: &bradian_security::AuditEntry, offset: u64) -> bool {
         if let Some(p) = &self.principal {
             if &entry.principal_id != p { return false; }
         }
@@ -242,6 +331,18 @@ impl AuditTailFilters {
         }
         if let Some(t) = self.after_ms {
             if entry.timestamp_ms <= t { return false; }
+        }
+        if let Some(c) = self.before_cursor {
+            // Strict less-than on (ts, offset).
+            if !(entry.timestamp_ms < c.ts_ms
+                || (entry.timestamp_ms == c.ts_ms && offset < c.offset))
+            { return false; }
+        }
+        if let Some(c) = self.after_cursor {
+            // Strict greater-than on (ts, offset).
+            if !(entry.timestamp_ms > c.ts_ms
+                || (entry.timestamp_ms == c.ts_ms && offset > c.offset))
+            { return false; }
         }
         true
     }
@@ -266,54 +367,65 @@ fn tail_audit(
         return Ok(AuditTailResponse {
             entries: Vec::new(), parse_errors: 0,
             oldest_ms: None, newest_ms: None, has_more: false,
+            oldest_cursor: None, newest_cursor: None,
         });
     }
     let file = std::fs::File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut window: VecDeque<bradian_security::AuditEntry> =
+    let mut reader = BufReader::new(file);
+    // ADR 0401 — track the byte offset at the start
+    // of each line so `(timestamp_ms, offset)`
+    // tuples give a total order over entries. Pair
+    // offsets with their entries in the bounded
+    // window so the response's
+    // oldest_cursor/newest_cursor can encode them.
+    let mut window: VecDeque<(u64, bradian_security::AuditEntry)> =
         VecDeque::with_capacity(limit);
     let mut parse_errors = 0usize;
-    // ADR 0396 + 0397 — `has_more` fires the first
-    // time the bounded VecDeque drops a matching
-    // entry at EITHER end. Default/backward
-    // paginates keeps the LAST limit (drops at
-    // head). Forward paginates keep the FIRST limit
-    // (drops at tail). Either case means "there's
-    // more matching entries beyond this window".
     let mut has_more = false;
-    for line in reader.lines() {
-        let line = line?;
-        if line.is_empty() { continue; }
-        let entry: bradian_security::AuditEntry = match serde_json::from_str(&line) {
+    let mut offset: u64 = 0;
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        let line_start = offset;
+        let bytes_read = reader.read_line(&mut buf)?;
+        if bytes_read == 0 { break; }
+        offset += bytes_read as u64;
+        let trimmed = buf.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() { continue; }
+        let entry: bradian_security::AuditEntry = match serde_json::from_str(trimmed) {
             Ok(e)  => e,
             Err(_) => { parse_errors += 1; continue; }
         };
-        if !filters.matches(&entry) { continue; }
+        if !filters.matches(&entry, line_start) { continue; }
         if forward {
             if window.len() == limit {
-                // First `limit` already filled —
-                // any later match is a drop at the
-                // tail.
                 has_more = true;
                 continue;
             }
-            window.push_back(entry);
+            window.push_back((line_start, entry));
         } else {
             if window.len() == limit {
                 window.pop_front();
                 has_more = true;
             }
-            window.push_back(entry);
+            window.push_back((line_start, entry));
         }
     }
-    let oldest_ms = window.front().map(|e| e.timestamp_ms);
-    let newest_ms = window.back().map(|e| e.timestamp_ms);
+    let oldest_cursor = window.front().map(|(off, e)|
+        encode_cursor(AuditCursor { ts_ms: e.timestamp_ms, offset: *off }));
+    let newest_cursor = window.back().map(|(off, e)|
+        encode_cursor(AuditCursor { ts_ms: e.timestamp_ms, offset: *off }));
+    let oldest_ms = window.front().map(|(_, e)| e.timestamp_ms);
+    let newest_ms = window.back().map(|(_, e)| e.timestamp_ms);
+    let entries: Vec<_> = window.into_iter().map(|(_, e)| e).collect();
     Ok(AuditTailResponse {
-        entries: window.into(),
+        entries,
         parse_errors,
         oldest_ms,
         newest_ms,
         has_more,
+        oldest_cursor,
+        newest_cursor,
     })
 }
 

@@ -595,3 +595,175 @@ async fn audit_tail_default_response_carries_newest_ms() {
     assert_eq!(v["oldest_ms"].as_i64(), Some(1));
     assert_eq!(v["has_more"].as_bool(), Some(false));
 }
+
+// ---------- ADR 0401: opaque cursor pagination ----------
+
+#[tokio::test]
+async fn audit_tail_response_carries_oldest_cursor_and_newest_cursor() {
+    let state = make_state();
+    let entries: Vec<_> = (1..=5).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=3")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert!(!v["oldest_cursor"].as_str().unwrap_or("").is_empty(),
+        "oldest_cursor must be a base64url string on non-empty window");
+    assert!(!v["newest_cursor"].as_str().unwrap_or("").is_empty(),
+        "newest_cursor must be a base64url string on non-empty window");
+    assert_ne!(v["oldest_cursor"], v["newest_cursor"],
+        "cursors differ when there's more than one entry");
+}
+
+#[tokio::test]
+async fn audit_tail_before_cursor_pages_backwards_collision_safe() {
+    // Seed two entries at the SAME timestamp_ms;
+    // paginating with before_ms would collapse
+    // them, but the opaque cursor walks correctly.
+    let state = make_state();
+    let seed = vec![
+        sample_entry(100, "execute_rows"),
+        sample_entry(100, "execute_rows"),
+        sample_entry(100, "execute_rows"),
+        sample_entry(200, "execute_rows"),
+        sample_entry(300, "execute_rows"),
+    ];
+    let path = seed_audit_log(&seed);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let fetch = |app: axum::Router, cursor: Option<String>| async move {
+        let uri = match cursor {
+            Some(c) => format!("/api/analytics/v1/audit/tail?limit=2&before={c}"),
+            None    => "/api/analytics/v1/audit/tail?limit=2".to_string(),
+        };
+        let response = app.oneshot(
+            Request::builder().uri(uri)
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .body(axum::body::Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    };
+
+    let p1 = fetch(app.clone(), None).await;
+    let ts1: Vec<i64> = p1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, vec![200, 300]);
+    assert_eq!(p1["has_more"].as_bool(), Some(true));
+    let cursor = p1["oldest_cursor"].as_str().unwrap().to_string();
+
+    // The second page must walk INTO the ts=100
+    // trio, picking two of them (not all three or
+    // none). Because the cursor is (ts=200,
+    // offset=...) strictly-less-than, it excludes
+    // the 200 and picks the last two 100-entries.
+    let p2 = fetch(app.clone(), Some(cursor)).await;
+    let ts2: Vec<i64> = p2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, vec![100, 100]);
+    assert_eq!(p2["has_more"].as_bool(), Some(true));
+    let cursor = p2["oldest_cursor"].as_str().unwrap().to_string();
+
+    // Final page: one remaining ts=100 entry.
+    let p3 = fetch(app, Some(cursor)).await;
+    let ts3: Vec<i64> = p3["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts3, vec![100]);
+    assert_eq!(p3["has_more"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn audit_tail_after_cursor_pages_forward_collision_safe() {
+    let state = make_state();
+    let seed = vec![
+        sample_entry(100, "execute_rows"),
+        sample_entry(100, "execute_rows"),
+        sample_entry(100, "execute_rows"),
+        sample_entry(200, "execute_rows"),
+    ];
+    let path = seed_audit_log(&seed);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+
+    // Walk forward starting from the very first
+    // entry. after_cursor is strictly greater
+    // than; we need a cursor pointing BEFORE the
+    // first entry. The simplest way: ask for
+    // limit=1 to get the first entry, then use
+    // ITS cursor to walk forward.
+    let first = {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .uri("/api/analytics/v1/audit/tail?limit=1&after_ms=0")
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .body(axum::body::Body::empty()).unwrap()
+        ).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    };
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    let cursor = first["newest_cursor"].as_str().unwrap().to_string();
+
+    // Next forward page from that cursor.
+    let response = app.oneshot(
+        Request::builder()
+            .uri(format!("/api/analytics/v1/audit/tail?limit=2&after={cursor}"))
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    // Two entries after the first ts=100 — those
+    // are the other two ts=100 entries.
+    assert_eq!(ts, vec![100, 100]);
+    assert_eq!(v["has_more"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn audit_tail_malformed_cursor_returns_400() {
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[sample_entry(1, "execute_rows")]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?before=not-base64url!!")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(v["code"], "audit_tail_bad_cursor");
+}
+
+#[tokio::test]
+async fn audit_tail_ms_cursors_still_work_for_backward_compat() {
+    // ADR 0396 / 0397 before_ms + after_ms still
+    // work alongside the new opaque cursors.
+    let state = make_state();
+    let entries: Vec<_> = (1..=5).map(|t| sample_entry(t, "execute_rows")).collect();
+    let path = seed_audit_log(&entries);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&before_ms=4")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2, 3]);
+}

@@ -68,7 +68,11 @@ export function SecurityPage() {
   // user has walked back through; the live `tail`
   // query always renders the newest window.
   const [olderPages, setOlderPages] = useState<AuditEntry[][]>([]);
-  const [beforeCursor, setBeforeCursor] = useState<number | undefined>(undefined);
+  // ADR 0401 — opaque base64url cursor (walks
+  // collision-safe across entries sharing a
+  // millisecond). Replaces the ADR 0396 ms-only
+  // cursor.
+  const [beforeCursor, setBeforeCursor] = useState<string | undefined>(undefined);
 
   const tail = useQuery({
     queryKey: ['audit-tail'],
@@ -82,16 +86,16 @@ export function SecurityPage() {
 
   const entries: AuditEntry[] = tail.data?.entries ?? [];
   const parseErrors = tail.data?.parse_errors ?? 0;
-  const liveOldest = tail.data?.oldest_ms;
-  const effectiveCursor = beforeCursor ?? liveOldest;
+  const liveOldestCursor = tail.data?.oldest_cursor;
+  const effectiveCursor = beforeCursor ?? liveOldestCursor;
   const liveHasMore = tail.data?.has_more ?? false;
 
   const loadOlder = async () => {
-    if (effectiveCursor === undefined) return;
-    const older = await api.auditTail(100, { before_ms: effectiveCursor });
+    if (!effectiveCursor) return;
+    const older = await api.auditTail(100, { before: effectiveCursor });
     setOlderPages((prev) => [...prev, older.entries]);
-    if (older.has_more && older.oldest_ms !== undefined) {
-      setBeforeCursor(older.oldest_ms);
+    if (older.has_more && older.oldest_cursor) {
+      setBeforeCursor(older.oldest_cursor);
     } else {
       setBeforeCursor(undefined);
     }
@@ -103,7 +107,7 @@ export function SecurityPage() {
   };
 
   const canLoadOlder =
-    olderPages.length === 0 ? liveHasMore : beforeCursor !== undefined;
+    olderPages.length === 0 ? liveHasMore : beforeCursor !== undefined && beforeCursor.length > 0;
   // Render newest-last: live tail, then each older
   // page in the order they were loaded (newest-older
   // first, oldest-older last). Reverse that for
