@@ -102,6 +102,16 @@ pub type SqlResult<T> = Result<T, SqlError>;
 /// ADR + corpus doc update.
 pub const SQL_PROFILE_VERSION: &str = "bradian-sql-g1-2026-11-16";
 
+/// ADR 0399 — terminal summary returned by
+/// `SqlEngine::execute_streaming`. On SELECT paths
+/// the caller consumed the rows via the `on_row`
+/// callback; we only return the count here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamSummary {
+    Command { affected: u64 },
+    Rows    { rows_returned: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlResultSet {
     Command { affected: u64 },
@@ -5484,6 +5494,55 @@ impl SqlEngine {
 
     pub fn execute_with_control(&self, sql: &str, control: &ScanControl) -> SqlResult<SqlResultSet> {
         self.execute_impl(sql, control, None, None, None)
+    }
+
+    /// ADR 0399 — streaming callback API over the
+    /// existing materialized executor. Invokes
+    /// `on_header` once with the result columns +
+    /// types, then `on_row` per row. Returns
+    /// `StreamSummary::Command { affected }` for
+    /// non-SELECT statements (no header/row calls).
+    ///
+    /// **Shim semantics**: the engine still
+    /// materializes the full `SqlResultSet` before
+    /// the first callback fires. Peak server-side
+    /// memory is NOT reduced; the benefit is a
+    /// stable callback interface that a true
+    /// row-at-a-time engine can later implement
+    /// without changing callers. True lazy
+    /// iteration at every pass boundary
+    /// (`execute_impl_single`, `execute_set_ops`,
+    /// UNION arms) is a separate follow-up —
+    /// callers who need actual incremental server
+    /// memory should wait for that ADR.
+    ///
+    /// Callers who error inside `on_row` abort the
+    /// stream; subsequent rows are not delivered
+    /// and the error surfaces from this call.
+    pub fn execute_streaming<H, R>(
+        &self,
+        sql: &str,
+        control: &ScanControl,
+        mut on_header: H,
+        mut on_row: R,
+    ) -> SqlResult<StreamSummary>
+    where
+        H: FnMut(&[String], &[crate::model::DataType]),
+        R: FnMut(Vec<Value>) -> SqlResult<()>,
+    {
+        match self.execute_with_control(sql, control)? {
+            SqlResultSet::Rows { columns, rows, column_types } => {
+                on_header(&columns, &column_types);
+                let rows_returned = rows.len() as u64;
+                for row in rows {
+                    on_row(row)?;
+                }
+                Ok(StreamSummary::Rows { rows_returned })
+            }
+            SqlResultSet::Command { affected } => {
+                Ok(StreamSummary::Command { affected })
+            }
+        }
     }
 
     /// ADR 0153 — `execute` with an ADR 0123 row/column/
