@@ -484,3 +484,111 @@ async fn trusted_header_requires_the_admin_bearer_still() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED,
         "trusted header must not bypass bearer auth");
 }
+
+// ---------- ADR 0402: XFCC Subject CN parsing ----------
+
+async fn post_execute_with_headers(
+    state: bradian_serving::state::SharedState,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value) {
+    let app = router(state);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/api/wire/v1/execute")
+        .header("authorization", format!("Bearer {}", admin_token()))
+        .header("content-type", "application/json");
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let response = app.oneshot(
+        builder.body(axum::body::Body::from(body.to_string())).unwrap()
+    ).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .unwrap_or(serde_json::Value::Null);
+    (status, v)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_single_entry_subject_cn_attributes_audit_to_cn() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (status, _body) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=468ed;Subject="CN=alice,O=acme,C=US""#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_chain_takes_last_entry_cn() {
+    // Envoy appends per-proxy entries at the top
+    // level. The last entry is the origin client.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mesh-proxy,C=US", Hash=bb;Subject="CN=bob,C=US""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bob");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_missing_cn_falls_back_to_bearer_id() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        // Subject without CN:
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="O=acme,C=US""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_malformed_header_falls_back_to_bearer_id() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert", "not-xfcc-formatted")],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_still_requires_admin_bearer() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice,O=acme""#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}

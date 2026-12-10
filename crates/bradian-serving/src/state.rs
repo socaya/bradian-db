@@ -79,26 +79,47 @@ pub struct ServerState {
     /// after the response returns.
     pub inflight_requests: parking_lot::Mutex<
         HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
-    /// ADR 0400 — optional HTTP header name that
-    /// carries a verified client-certificate CN from
-    /// an UPSTREAM mTLS terminator (Envoy, nginx).
-    /// When set, the auth middleware (`require_bootstrap_admin`)
-    /// overrides the bearer-token principal's id with
-    /// the header value, so audit entries attribute
-    /// the real end-user even though the bearer
-    /// gates access. `None` preserves the pre-0400
-    /// behaviour (principal id is always the bearer-
-    /// token's registered id — "bootstrap-admin" in
-    /// the current CLI).
+    /// ADR 0400 + 0402 — optional trusted-upstream
+    /// mTLS principal header. The name tells the
+    /// middleware which header to read; the format
+    /// tells it how to extract the CN from the value
+    /// (raw, Envoy-style
+    /// `x-forwarded-client-cert` CSV, …). `None`
+    /// preserves the pre-0400 behaviour (header
+    /// ignored; principal id = bearer-token id).
     ///
     /// **Operator responsibility:** only enable this
     /// when the reverse proxy is the ONLY path into
     /// the server. A direct loopback caller can
-    /// otherwise spoof any identity by setting the
-    /// header. In-process TLS termination (making
-    /// the header unnecessary) is a separate
-    /// follow-up.
-    pub trusted_principal_header: RwLock<Option<String>>,
+    /// otherwise spoof any identity. In-process TLS
+    /// termination (making the header unnecessary)
+    /// is a separate follow-up.
+    pub trusted_principal_header: RwLock<Option<TrustedHeaderConfig>>,
+}
+
+/// ADR 0400 + 0402 — the configured trusted-
+/// principal header: its wire name plus the format
+/// the middleware should use to extract a CN.
+#[derive(Clone, Debug)]
+pub struct TrustedHeaderConfig {
+    pub name:   String,
+    pub format: TrustedHeaderFormat,
+}
+
+/// ADR 0400 + 0402 — how to extract a principal CN
+/// from a trusted header's raw string value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustedHeaderFormat {
+    /// ADR 0400 — treat the whole header value as
+    /// the CN, trimmed. Use when an operator-chosen
+    /// reverse proxy already extracts the CN.
+    Raw,
+    /// ADR 0402 — parse the header as an Envoy
+    /// `x-forwarded-client-cert` CSV, take the LAST
+    /// entry (closest to origin per the RFC 7239
+    /// chain-of-proxies convention), find
+    /// `Subject="..."`, extract `CN=<value>`.
+    XfccSubjectCn,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -113,7 +134,7 @@ impl std::fmt::Debug for ServerState {
             .field("memory_pressure_attached", &self.memory_pressure.read().is_some())
             .field("inflight_requests",  &self.inflight_requests.lock().len())
             .field("trusted_principal_header",
-                &self.trusted_principal_header.read().as_deref().unwrap_or(""))
+                &self.trusted_principal_header.read().is_some())
             .finish()
     }
 }
@@ -161,12 +182,30 @@ impl ServerState {
         })
     }
 
-    /// ADR 0400 — install the HTTP header name the
-    /// auth middleware should read for the verified
-    /// upstream-mTLS client CN. See the field doc
-    /// for operator-responsibility notes.
+    /// ADR 0400 — install a trusted-upstream header
+    /// that carries the client CN verbatim (operator
+    /// reverse proxy already extracted it). See
+    /// `attach_xfcc_header` for Envoy-default
+    /// `x-forwarded-client-cert` parsing.
     pub fn attach_trusted_principal_header(&self, name: impl Into<String>) {
-        *self.trusted_principal_header.write() = Some(name.into());
+        *self.trusted_principal_header.write() = Some(TrustedHeaderConfig {
+            name:   name.into(),
+            format: TrustedHeaderFormat::Raw,
+        });
+    }
+
+    /// ADR 0402 — install an Envoy-style
+    /// `x-forwarded-client-cert` header. The
+    /// middleware parses the CSV per RFC 7239,
+    /// takes the last entry (closest to the
+    /// origin), finds `Subject="..."`, and extracts
+    /// `CN=<value>`. Operators typically pass the
+    /// literal header name `x-forwarded-client-cert`.
+    pub fn attach_xfcc_header(&self, name: impl Into<String>) {
+        *self.trusted_principal_header.write() = Some(TrustedHeaderConfig {
+            name:   name.into(),
+            format: TrustedHeaderFormat::XfccSubjectCn,
+        });
     }
 
     /// ADR 0394 — install the memory-pressure harness
