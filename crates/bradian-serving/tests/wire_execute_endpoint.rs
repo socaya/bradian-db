@@ -384,3 +384,103 @@ async fn phase_engine_us_also_populated_on_command_and_error() {
     // Error went through the parser → engine ran → phase_engine_us > 0.
     assert!(body["phase_engine_us"].as_u64().unwrap_or(0) > 0);
 }
+
+// ---------- ADR 0400: trusted-upstream principal header ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_header_overrides_audit_principal_id() {
+    // When state.trusted_principal_header is set,
+    // the auth middleware reads that header off the
+    // request and uses its value as the audit
+    // principal_id (while still gating access on
+    // the admin bearer).
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_trusted_principal_header("x-bradian-principal-cn");
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-bradian-principal-cn", "alice")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_trusted_header_config_the_bearer_identity_sticks() {
+    // No attach_trusted_principal_header call ->
+    // the header on the request is ignored; audit
+    // keeps the bearer-token's "bootstrap-admin".
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-bradian-principal-cn", "attacker-would-be")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_header_present_but_empty_falls_back_to_bearer_id() {
+    // Empty / whitespace-only header value does
+    // NOT override; the bearer identity sticks.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_trusted_principal_header("x-bradian-principal-cn");
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-bradian-principal-cn", "   ")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_header_requires_the_admin_bearer_still() {
+    // The trusted header does NOT bypass the
+    // bearer-token check — access is still gated
+    // on bootstrap-admin, the header only changes
+    // the attributed principal id.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_trusted_principal_header("x-bradian-principal-cn");
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .header("x-bradian-principal-cn", "alice")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED,
+        "trusted header must not bypass bearer auth");
+}

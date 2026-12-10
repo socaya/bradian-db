@@ -79,6 +79,26 @@ pub struct ServerState {
     /// after the response returns.
     pub inflight_requests: parking_lot::Mutex<
         HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// ADR 0400 — optional HTTP header name that
+    /// carries a verified client-certificate CN from
+    /// an UPSTREAM mTLS terminator (Envoy, nginx).
+    /// When set, the auth middleware (`require_bootstrap_admin`)
+    /// overrides the bearer-token principal's id with
+    /// the header value, so audit entries attribute
+    /// the real end-user even though the bearer
+    /// gates access. `None` preserves the pre-0400
+    /// behaviour (principal id is always the bearer-
+    /// token's registered id — "bootstrap-admin" in
+    /// the current CLI).
+    ///
+    /// **Operator responsibility:** only enable this
+    /// when the reverse proxy is the ONLY path into
+    /// the server. A direct loopback caller can
+    /// otherwise spoof any identity by setting the
+    /// header. In-process TLS termination (making
+    /// the header unnecessary) is a separate
+    /// follow-up.
+    pub trusted_principal_header: RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -92,6 +112,8 @@ impl std::fmt::Debug for ServerState {
             .field("audit_attached",     &self.audit.read().is_some())
             .field("memory_pressure_attached", &self.memory_pressure.read().is_some())
             .field("inflight_requests",  &self.inflight_requests.lock().len())
+            .field("trusted_principal_header",
+                &self.trusted_principal_header.read().as_deref().unwrap_or(""))
             .finish()
     }
 }
@@ -135,7 +157,16 @@ impl ServerState {
             audit: RwLock::new(None),
             memory_pressure: RwLock::new(None),
             inflight_requests: parking_lot::Mutex::new(HashMap::new()),
+            trusted_principal_header: RwLock::new(None),
         })
+    }
+
+    /// ADR 0400 — install the HTTP header name the
+    /// auth middleware should read for the verified
+    /// upstream-mTLS client CN. See the field doc
+    /// for operator-responsibility notes.
+    pub fn attach_trusted_principal_header(&self, name: impl Into<String>) {
+        *self.trusted_principal_header.write() = Some(name.into());
     }
 
     /// ADR 0394 — install the memory-pressure harness
