@@ -440,44 +440,51 @@ pub struct WireServer {
     per_principal: Arc<parking_lot::Mutex<PrincipalRegistry>>,
 }
 
-/// ADR 0380 — bounded registry of per-principal
+/// ADR 0380 + 0406 — bounded registry of per-principal
 /// counters. The ADR 0379 raw HashMap had no cap, so a
 /// server in a rotating-token deployment would
-/// accumulate entries forever. This wrapper maintains
-/// FIFO insertion order and evicts the oldest-inserted
-/// principal once the map reaches `cap`.
+/// accumulate entries forever. ADR 0380 shipped FIFO-
+/// on-insertion-order eviction; ADR 0406 upgrades to
+/// true LRU: every `get_or_insert` bumps the key's
+/// access token, and the min-token entry is evicted on
+/// cap-overflow. This preserves the single-mutex
+/// contract while keeping ACTIVE principals' stats
+/// visible even after long operational quiet periods
+/// for any one of them.
 ///
-/// FIFO (not true LRU) because:
-/// - Hot-path cost is bounded to lookup + maybe-insert;
-///   no per-access bookkeeping.
-/// - Operator value of "recently seen" vs "first seen"
-///   is roughly equivalent for admin dashboards that
-///   query `stats_by_principal()` on a short cadence.
-/// - Zero new dependencies — a `VecDeque<String>`
-///   siblings to the `HashMap` covers it.
+/// Hot-path cost: O(1) for `get_or_insert` (token
+/// bump). Eviction cost: O(n) scan on cap-overflow
+/// only, which is a cold path by construction.
 ///
 /// The cap defaults to 1024; a `with_max_tracked_principals`
 /// builder on `WireServer` sets a different value.
 pub(crate) struct PrincipalRegistry {
-    pub(crate) inner: std::collections::HashMap<String, Arc<ServerCounters>>,
-    order: std::collections::VecDeque<String>,
+    pub(crate) entries: std::collections::HashMap<String, PrincipalEntry>,
+    /// Monotone access-token source. Each
+    /// `get_or_insert` increments this and stamps the
+    /// hit/insert entry with the new value; eviction
+    /// drops the entry with the smallest token.
+    next_token: u64,
     cap: usize,
     /// ADR 0382 — monotone counter of principals evicted
-    /// by the FIFO policy. Surfaces as
-    /// `WireServer::principal_evictions()` and
-    /// `bradian_principal_evictions_total` in Prometheus
+    /// by the LRU policy (name preserved for Prometheus
+    /// compatibility with ADR 0380's `bradian_principal_evictions_total`).
+    /// Surfaces as `WireServer::principal_evictions()`
     /// so operators know the cap has kicked in and can
     /// decide whether to raise it.
     evictions: u64,
 }
 
+pub(crate) struct PrincipalEntry {
+    pub(crate) counters: Arc<ServerCounters>,
+    pub(crate) access_token: u64,
+}
+
 impl PrincipalRegistry {
     pub(crate) fn with_cap(cap: usize) -> Self {
         Self {
-            inner: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            // Zero would make the map perpetually empty
-            // and the hot path thrash; clamp to at least 1.
+            entries: std::collections::HashMap::new(),
+            next_token: 0,
             cap: cap.max(1),
             evictions: 0,
         }
@@ -485,20 +492,36 @@ impl PrincipalRegistry {
     pub(crate) fn cap(&self) -> usize { self.cap }
     pub(crate) fn evictions(&self) -> u64 { self.evictions }
     pub(crate) fn get_or_insert(&mut self, who: &str) -> Arc<ServerCounters> {
-        if let Some(c) = self.inner.get(who) { return c.clone(); }
-        if self.inner.len() >= self.cap {
-            if let Some(evict) = self.order.pop_front() {
-                self.inner.remove(&evict);
-                // ADR 0382 — bump the eviction counter
-                // AFTER the entry is actually removed so a
-                // reader sees `evictions >= N` only when
-                // at least N principals were truly dropped.
+        self.next_token = self.next_token.saturating_add(1);
+        let token = self.next_token;
+        if let Some(e) = self.entries.get_mut(who) {
+            // Hit: bump the access token so this entry
+            // becomes the most-recently-used. O(1).
+            e.access_token = token;
+            return e.counters.clone();
+        }
+        if self.entries.len() >= self.cap {
+            // Miss + full: evict the least-recently-
+            // used entry (the one with the smallest
+            // access_token). O(n) scan; acceptable
+            // because eviction is a cold path.
+            if let Some(min_key) = self.entries.iter()
+                .min_by_key(|(_, e)| e.access_token)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&min_key);
+                // ADR 0382 — bump AFTER removal so a
+                // reader sees `evictions >= N` only
+                // when at least N principals were
+                // truly dropped.
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
         let c = Arc::new(ServerCounters::default());
-        self.inner.insert(who.to_string(), c.clone());
-        self.order.push_back(who.to_string());
+        self.entries.insert(who.to_string(), PrincipalEntry {
+            counters: c.clone(),
+            access_token: token,
+        });
         c
     }
 }
@@ -876,8 +899,8 @@ impl WireServer {
         -> std::collections::BTreeMap<String, WireServerStats>
     {
         let g = self.per_principal.lock();
-        g.inner.iter()
-            .map(|(k, c)| (k.clone(), counters_snapshot(c)))
+        g.entries.iter()
+            .map(|(k, e)| (k.clone(), counters_snapshot(&e.counters)))
             .collect()
     }
 
@@ -988,7 +1011,7 @@ impl WireServer {
             (g.evictions(), g.cap())
         };
         let _ = writeln!(out,
-            "# HELP bradian_principal_evictions_total principals evicted by the ADR 0380 FIFO cap\n\
+            "# HELP bradian_principal_evictions_total principals evicted by the ADR 0406 LRU cap\n\
              # TYPE bradian_principal_evictions_total counter\n\
              bradian_principal_evictions_total {}",
             evictions);
@@ -4063,22 +4086,30 @@ mod tests {
     }
 
     #[test]
-    fn principal_registry_repeat_lookup_doesnt_evict_or_reorder() {
-        // ADR 0380 — looking up an EXISTING principal
-        // must not touch eviction order. FIFO is on
-        // INSERT order, not access order.
+    fn principal_registry_repeat_lookup_promotes_entry_under_lru() {
+        // ADR 0406 — looking up an EXISTING principal
+        // bumps its access token; the next cap-
+        // overflow evicts the LEAST-RECENTLY-USED
+        // entry instead of the oldest-inserted. This
+        // test is the semantic witness for the ADR
+        // 0380 → 0406 switch.
         let (_dir, engine) = fresh_engine();
         let server = WireServer::new(engine).with_max_tracked_principals(2);
-        let _ = server.principal_counters("alice");  // oldest
-        let _ = server.principal_counters("bob");    // newest
-        // Repeated lookup of alice doesn't move her.
-        let _ = server.principal_counters("alice");
-        // New principal → alice (still oldest-inserted)
-        // gets evicted.
-        let _ = server.principal_counters("carol");
+        let _ = server.principal_counters("alice");  // token=1
+        let _ = server.principal_counters("bob");    // token=2
+        // Re-touch alice → her token is now 3.
+        let _ = server.principal_counters("alice");  // token=3
+        // New principal → min-token (bob with 2) is
+        // evicted under LRU. Under the pre-0406 FIFO
+        // policy this would have evicted alice.
+        let _ = server.principal_counters("carol");  // token=4
         let snap = server.stats_by_principal();
-        assert!(!snap.contains_key("alice"));
-        assert!(snap.contains_key("bob"));
+        assert!(snap.contains_key("alice"),
+            "alice was re-touched after insert and must survive LRU; \
+             snap={:?}", snap.keys().collect::<Vec<_>>());
+        assert!(!snap.contains_key("bob"),
+            "bob was the least-recently-used and must evict; \
+             snap={:?}", snap.keys().collect::<Vec<_>>());
         assert!(snap.contains_key("carol"));
     }
 

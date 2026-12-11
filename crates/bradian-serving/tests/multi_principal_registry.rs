@@ -154,12 +154,14 @@ async fn stats_by_principal_accumulates_independently_across_concurrent_sessions
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn principal_fifo_eviction_fires_once_cap_is_exceeded_under_live_traffic() {
-    // ADR 0391 — cap=3 principals; drive 4 distinct
-    // principals through live Execute traffic. The
-    // oldest-inserted principal's per-principal stats
-    // must be evicted; the eviction counter bumps to 1;
-    // the remaining three principals' stats are intact.
+async fn principal_lru_eviction_fires_once_cap_is_exceeded_under_live_traffic() {
+    // ADR 0391 + 0406 — cap=3 principals; drive 4
+    // distinct principals through live Execute traffic.
+    // Each principal makes ONE Execute and goes
+    // quiet, so the least-recently-used entry (ADR
+    // 0406) coincides with the oldest-inserted (ADR
+    // 0380). Either policy evicts alice; this test
+    // continues to hold after the ADR 0406 switch.
     let (_dir, engine) = fresh_engine();
     let server = WireServer::new(engine).with_max_tracked_principals(3);
     assert_eq!(server.max_tracked_principals(), 3);
@@ -183,8 +185,8 @@ async fn principal_fifo_eviction_fires_once_cap_is_exceeded_under_live_traffic()
         client.bye().await.unwrap();
         // Wait for the handler to finish its per-principal
         // bump before moving to the next principal; keeps
-        // insertion order deterministic for the FIFO
-        // assertion below.
+        // access order deterministic for the LRU
+        // assertion below (ADR 0406).
         let p_check = principal.to_string();
         wait_until(&server, move |s| {
             s.stats_by_principal().contains_key(&p_check)
@@ -197,15 +199,17 @@ async fn principal_fifo_eviction_fires_once_cap_is_exceeded_under_live_traffic()
     // Settle: exactly one eviction, registry at cap.
     wait_until(&server, |s| s.principal_evictions() == 1).await;
     assert_eq!(server.principal_evictions(), 1,
-        "expected exactly one FIFO eviction");
+        "expected exactly one LRU eviction");
 
     let by_principal = server.stats_by_principal();
     assert_eq!(by_principal.len(), 3,
         "registry should still be at cap=3; got {:?}",
         by_principal.keys().collect::<Vec<_>>());
-    // Oldest-inserted ("alice") was evicted.
+    // Alice is both oldest-inserted and least-
+    // recently-used in this scenario; LRU evicts
+    // her.
     assert!(!by_principal.contains_key("alice"),
-        "alice should have been FIFO-evicted; registry: {:?}",
+        "alice should have been LRU-evicted; registry: {:?}",
         by_principal.keys().collect::<Vec<_>>());
     for still_tracked in ["bob", "carol", "dave"] {
         assert!(by_principal.contains_key(still_tracked),
