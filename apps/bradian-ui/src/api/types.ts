@@ -214,4 +214,9 @@ export interface AuditTailResponse {
   /// ADR 0401 — opaque base64url cursor for the
   /// LAST entry; pass as `after` to walk newer.
   newest_cursor?: string;
+  /// ADR 0405 — inode number of the audit log
+  /// file (Unix) or absent elsewhere. Compare
+  /// across responses to detect mid-pagination
+  /// rotation.
+  generation?: number;
 }

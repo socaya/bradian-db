@@ -199,6 +199,19 @@ pub struct AuditTailResponse {
     /// next "load newer" request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_cursor: Option<String>,
+    /// ADR 0405 — file-identity marker for the
+    /// audit log this response read from. On Unix
+    /// it's the inode number; on other platforms
+    /// it's `None`. Clients paginating backwards
+    /// can compare `generation` across responses to
+    /// detect mid-pagination rotation (`logrotate`
+    /// renaming audit.log → audit.log.1 and
+    /// recreating audit.log); a mismatched value
+    /// means the cursor's byte-offset no longer
+    /// points at what the client expected and
+    /// pagination must be restarted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 async fn audit_tail(
@@ -212,6 +225,7 @@ async fn audit_tail(
             entries: Vec::new(), parse_errors: 0,
             oldest_ms: None, newest_ms: None, has_more: false,
             oldest_cursor: None, newest_cursor: None,
+            generation: None,
         }));
     };
     // ADR 0401 — parse opaque cursors before
@@ -368,9 +382,15 @@ fn tail_audit(
             entries: Vec::new(), parse_errors: 0,
             oldest_ms: None, newest_ms: None, has_more: false,
             oldest_cursor: None, newest_cursor: None,
+            generation: None,
         });
     }
     let file = std::fs::File::open(path)?;
+    // ADR 0405 — stamp the file identity marker so
+    // clients paginating backwards can detect mid-
+    // pagination rotation. Unix-only via inode;
+    // other platforms get `None`.
+    let generation = read_generation(&file);
     let mut reader = BufReader::new(file);
     // ADR 0401 — track the byte offset at the start
     // of each line so `(timestamp_ms, offset)`
@@ -426,7 +446,27 @@ fn tail_audit(
         has_more,
         oldest_cursor,
         newest_cursor,
+        generation,
     })
+}
+
+/// ADR 0405 — read the file's inode on Unix as a
+/// rotation-detection marker. `logrotate`'s
+/// standard flow (`mv audit.log audit.log.1`;
+/// recreate `audit.log`) changes the inode of the
+/// new file; a client comparing `generation`
+/// across pagination requests sees a mismatch and
+/// knows to restart. On non-Unix (Windows) the
+/// backing API is different and this function
+/// returns `None`.
+#[cfg(unix)]
+fn read_generation(file: &std::fs::File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| m.ino())
+}
+#[cfg(not(unix))]
+fn read_generation(_file: &std::fs::File) -> Option<u64> {
+    None
 }
 
 // ---------- ADR 0393: HTTP SQL bridge ----------

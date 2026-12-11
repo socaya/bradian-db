@@ -767,3 +767,111 @@ async fn audit_tail_ms_cursors_still_work_for_backward_compat() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![1, 2, 3]);
 }
+
+// ---------- ADR 0405: rotation-detection generation ----------
+
+#[tokio::test]
+async fn audit_tail_response_carries_generation_on_unix() {
+    // Non-empty audit file → generation is Some
+    // (on Unix the inode number).
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[sample_entry(1, "execute_rows")]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    if cfg!(unix) {
+        assert!(v["generation"].as_u64().is_some(),
+            "generation must be populated on Unix; got {v:?}");
+        assert!(v["generation"].as_u64().unwrap() > 0);
+    } else {
+        // On non-Unix the handler returns None; the
+        // envelope field is omitted by serde.
+        assert!(v.get("generation").is_none() || v["generation"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn audit_tail_generation_stays_stable_across_consecutive_reads() {
+    // Two reads of the SAME audit file → same
+    // generation (clients paginating backwards
+    // don't see spurious rotations).
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[sample_entry(1, "execute_rows")]));
+    let app = router(state);
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v1["generation"], v2["generation"]);
+}
+
+#[tokio::test]
+async fn audit_tail_generation_changes_after_rotation_rename() {
+    // Mimic logrotate: mv audit.jsonl audit.jsonl.1
+    // then recreate audit.jsonl. New inode → new
+    // generation.
+    let state = make_state();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    {
+        let log = AuditLog::open(path.clone()).unwrap();
+        log.record(&sample_entry(1, "execute_rows")).unwrap();
+    }
+    std::mem::forget(dir);
+    state.attach_audit_log_path(path.clone());
+    let app = router(state);
+
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let gen1 = v1["generation"].as_u64();
+
+    // Simulate rotation: rename, recreate with the
+    // same name and a new entry.
+    let rotated_path = path.with_extension("jsonl.1");
+    std::fs::rename(&path, &rotated_path).unwrap();
+    {
+        let log = AuditLog::open(path.clone()).unwrap();
+        log.record(&sample_entry(2, "execute_rows")).unwrap();
+    }
+
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let gen2 = v2["generation"].as_u64();
+
+    if cfg!(unix) {
+        assert!(gen1.is_some() && gen2.is_some());
+        assert_ne!(gen1, gen2,
+            "rotation must produce a different generation; \
+             both were {gen1:?} (file rotation via rename + recreate)");
+    }
+}
