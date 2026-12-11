@@ -90,6 +90,7 @@ password-hash    = { version = "0.5", features = ["alloc"] }
 hmac             = "0.12"
 sha2             = "0.10"
 base64           = "0.22"
+futures-util     = { version = "0.3", default-features = false, features = ["std"] }
 # ADR 0328 — enterprise OIDC JWT verification (RS256).
 rsa              = { version = "0.9", features = ["sha2", "pem"] }
 # ADR 0341 — enterprise OIDC JWT verification (ES256).

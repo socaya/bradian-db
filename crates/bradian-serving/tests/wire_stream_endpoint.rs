@@ -269,3 +269,35 @@ async fn mid_scan_cancel_by_request_id_ends_stream_with_error_frame() {
         other => panic!("expected trailing error or end, got {other:?}; frames={frames:#?}"),
     }
 }
+
+// ---------- ADR 0404: chunked transfer encoding ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_response_is_chunked_transfer_encoding_not_content_length() {
+    // ADR 0404 moved the body from Vec<u8> to a
+    // futures_util::stream::iter; axum should now
+    // emit the response as Transfer-Encoding:
+    // chunked (one chunk per frame) instead of
+    // Content-Length. The presence of a
+    // Content-Length header would mean axum
+    // concatenated the whole body — the pre-0404
+    // behaviour we just replaced.
+    let (state, _audit_path) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/stream")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id, label FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert!(headers.get("content-length").is_none(),
+        "streaming response must NOT carry Content-Length; got {headers:?}");
+    // Drain the body so the test shuts down cleanly.
+    let _ = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+}

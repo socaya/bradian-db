@@ -944,16 +944,17 @@ async fn wire_stream(
     let principal_id = principal.id.clone();
     let target = audit_target_of(&sql);
 
-    // Build the NDJSON body up-front — the scan is
-    // already materialized, so "streaming" here means
-    // writing the response in chunks with explicit
-    // flushes, not incremental scan. See ADR 0395
-    // §Scope.
-    let mut body = Vec::<u8>::with_capacity(256);
-    let push = |body: &mut Vec<u8>, frame: &WireStreamFrame| {
-        let line = serde_json::to_vec(frame).expect("WireStreamFrame is Serialize-infallible");
-        body.extend_from_slice(&line);
-        body.push(b'\n');
+    // ADR 0395 + 0404 — collect frames as a list;
+    // `ndjson_response` yields each as its own HTTP
+    // chunk via `Body::from_stream` so the browser
+    // can render the header + first rows as each
+    // chunk arrives instead of waiting on the full
+    // Content-Length. The engine is still
+    // materialized (ADR 0399 shim); peak server-side
+    // memory is unchanged.
+    let mut body: Vec<WireStreamFrame> = Vec::new();
+    let push = |body: &mut Vec<WireStreamFrame>, frame: WireStreamFrame| {
+        body.push(frame);
     };
     match result {
         Ok(SqlResultSet::Rows { columns, rows, column_types: engine_types }) => {
@@ -999,7 +1000,7 @@ async fn wire_stream(
                             phase_engine_us: Some(phase_engine_us),
                         });
                     }
-                    push(&mut body, &WireStreamFrame::Error {
+                    push(&mut body, WireStreamFrame::Error {
                         code: 4,
                         message: msg,
                         duration_ms, duration_us,
@@ -1010,15 +1011,15 @@ async fn wire_stream(
                     return Ok(ndjson_response(body));
                 }
             }
-            push(&mut body, &WireStreamFrame::Header {
+            push(&mut body, WireStreamFrame::Header {
                 columns: columns.clone(),
                 column_types,
                 deadline_ms,
             });
             for row in &rows {
-                push(&mut body, &WireStreamFrame::Row { row: row.clone() });
+                push(&mut body, WireStreamFrame::Row { row: row.clone() });
             }
-            push(&mut body, &WireStreamFrame::End {
+            push(&mut body, WireStreamFrame::End {
                 rows_returned, bytes_emitted,
                 duration_ms, duration_us,
                 cancel_cause: None,
@@ -1046,7 +1047,7 @@ async fn wire_stream(
             }
         }
         Ok(SqlResultSet::Command { affected }) => {
-            push(&mut body, &WireStreamFrame::Command {
+            push(&mut body, WireStreamFrame::Command {
                 affected, duration_ms, duration_us, deadline_ms,
                 phase_engine_us,
             });
@@ -1094,7 +1095,7 @@ async fn wire_stream(
                     phase_engine_us: Some(phase_engine_us),
                 });
             }
-            push(&mut body, &WireStreamFrame::Error {
+            push(&mut body, WireStreamFrame::Error {
                 code: if cause.as_deref() == Some("deadline") { 5 } else { 1 },
                 message,
                 duration_ms, duration_us,
@@ -1106,12 +1107,35 @@ async fn wire_stream(
     Ok(ndjson_response(body))
 }
 
-fn ndjson_response(body: Vec<u8>) -> axum::response::Response {
+/// ADR 0404 — turn a materialized frame list into
+/// a true chunked-transfer HTTP response. Each
+/// frame is serialized to its own `Bytes` chunk and
+/// yielded through `futures_util::stream::iter`;
+/// axum's `Body::from_stream` writes each chunk
+/// independently so a browser renders the header +
+/// first rows as they arrive rather than waiting on
+/// a full Content-Length.
+///
+/// Peak server memory is unchanged — the engine
+/// still materializes above us (ADR 0399 shim). The
+/// benefit is transport: no more "wait for the
+/// whole body" latency on large result sets.
+fn ndjson_response(frames: Vec<WireStreamFrame>) -> axum::response::Response {
     use axum::http::header;
+    use axum::body::Bytes;
+    let chunks: Vec<Result<Bytes, std::convert::Infallible>> = frames.into_iter()
+        .map(|frame| {
+            let mut line = serde_json::to_vec(&frame)
+                .expect("WireStreamFrame is Serialize-infallible");
+            line.push(b'\n');
+            Ok(Bytes::from(line))
+        })
+        .collect();
+    let stream = futures_util::stream::iter(chunks);
     axum::response::Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .body(axum::body::Body::from(body))
+        .body(axum::body::Body::from_stream(stream))
         .expect("static headers are valid")
 }
 
