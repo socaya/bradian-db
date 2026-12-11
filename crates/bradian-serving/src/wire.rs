@@ -477,7 +477,22 @@ pub(crate) struct PrincipalRegistry {
 
 pub(crate) struct PrincipalEntry {
     pub(crate) counters: Arc<ServerCounters>,
+    /// ADR 0406 — monotonic counter used by the LRU
+    /// eviction policy. Every `get_or_insert`
+    /// increments the registry's `next_token` and
+    /// stamps the hit/insert here; eviction drops
+    /// the smallest-token entry.
     pub(crate) access_token: u64,
+    /// ADR 0407 — wall-clock milliseconds since the
+    /// Unix epoch at the last `get_or_insert` call.
+    /// Used by `WireServer::prune_stale_principals`
+    /// to drop entries whose last touch exceeds a
+    /// configurable age. Separate from
+    /// `access_token` because the monotonic counter
+    /// has no clock semantics and two accesses in
+    /// the same millisecond are ordered but
+    /// indistinguishable for TTL purposes.
+    pub(crate) last_access_ms: i64,
 }
 
 impl PrincipalRegistry {
@@ -494,10 +509,12 @@ impl PrincipalRegistry {
     pub(crate) fn get_or_insert(&mut self, who: &str) -> Arc<ServerCounters> {
         self.next_token = self.next_token.saturating_add(1);
         let token = self.next_token;
+        let now_ms = wall_clock_ms();
         if let Some(e) = self.entries.get_mut(who) {
             // Hit: bump the access token so this entry
             // becomes the most-recently-used. O(1).
             e.access_token = token;
+            e.last_access_ms = now_ms;
             return e.counters.clone();
         }
         if self.entries.len() >= self.cap {
@@ -521,9 +538,36 @@ impl PrincipalRegistry {
         self.entries.insert(who.to_string(), PrincipalEntry {
             counters: c.clone(),
             access_token: token,
+            last_access_ms: now_ms,
         });
         c
     }
+
+    /// ADR 0407 — drop every entry whose
+    /// `last_access_ms` is older than `threshold_ms`.
+    /// Returns the number of entries removed and
+    /// bumps the same `evictions` counter the LRU
+    /// cap-overflow path uses (ADR 0382
+    /// `bradian_principal_evictions_total` surface
+    /// is preserved).
+    pub(crate) fn prune_older_than(&mut self, threshold_ms: i64) -> u64 {
+        let to_remove: Vec<String> = self.entries.iter()
+            .filter(|(_, e)| e.last_access_ms < threshold_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let n = to_remove.len() as u64;
+        for k in to_remove {
+            self.entries.remove(&k);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        n
+    }
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// ADR 0374 — the backing atomics for `WireServer::stats`.
@@ -838,6 +882,28 @@ impl WireServer {
     /// per-principal visibility to survive longer.
     pub fn principal_evictions(&self) -> u64 {
         self.per_principal.lock().evictions()
+    }
+
+    /// ADR 0407 — drop every tracked principal
+    /// whose most recent `get_or_insert` landed more
+    /// than `max_age_ms` wall-clock milliseconds
+    /// ago. Returns the count of entries removed.
+    /// Hot-path cost is paid HERE, not in
+    /// `get_or_insert`, so operators pay only when
+    /// they explicitly sweep (typical pattern: a
+    /// background task on a 1-minute tick calling
+    /// `prune_stale_principals(600_000)` for a
+    /// 10-minute TTL).
+    ///
+    /// Each removed entry bumps the same
+    /// ADR 0382 eviction counter the LRU cap-overflow
+    /// path uses, so
+    /// `bradian_principal_evictions_total`
+    /// reflects both policies on the same wire.
+    pub fn prune_stale_principals(&self, max_age_ms: u64) -> u64 {
+        let now_ms = wall_clock_ms();
+        let threshold_ms = now_ms.saturating_sub(max_age_ms as i64);
+        self.per_principal.lock().prune_older_than(threshold_ms)
     }
 
     /// ADR 0374 — snapshot of the server's cumulative
@@ -5563,5 +5629,66 @@ mod tests {
         let g = harness.admit(1 << 24).unwrap();
         drop(g);
         assert_eq!(harness.stats().failures, 0);
+    }
+
+    // ---------- ADR 0407: per-principal TTL ----------
+
+    #[test]
+    fn prune_stale_principals_drops_entries_older_than_threshold() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(16);
+        let _ = server.principal_counters("alice");
+        // Walk the clock forward on alice by backdating
+        // her last_access_ms past the threshold while
+        // leaving bob fresh.
+        {
+            let mut g = server.per_principal.lock();
+            let alice = g.entries.get_mut("alice").unwrap();
+            alice.last_access_ms = alice.last_access_ms.saturating_sub(10_000);
+        }
+        let _ = server.principal_counters("bob");
+        // Prune anything older than 5 seconds. Alice is
+        // 10s stale; bob was just touched.
+        let dropped = server.prune_stale_principals(5_000);
+        assert_eq!(dropped, 1);
+        assert_eq!(server.principal_evictions(), 1,
+            "ADR 0382 counter must bump on TTL eviction too");
+        let snap = server.stats_by_principal();
+        assert!(!snap.contains_key("alice"));
+        assert!(snap.contains_key("bob"));
+    }
+
+    #[test]
+    fn prune_stale_principals_is_noop_when_nothing_is_stale() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let _ = server.principal_counters("alice");
+        let _ = server.principal_counters("bob");
+        let dropped = server.prune_stale_principals(3_600_000);
+        assert_eq!(dropped, 0);
+        assert_eq!(server.principal_evictions(), 0);
+        assert_eq!(server.stats_by_principal().len(), 2);
+    }
+
+    #[test]
+    fn prune_stale_principals_drops_multiple_in_one_call() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        for who in ["alice", "bob", "carol"] {
+            let _ = server.principal_counters(who);
+        }
+        // Backdate everyone far into the past.
+        {
+            let mut g = server.per_principal.lock();
+            for (_, e) in g.entries.iter_mut() {
+                e.last_access_ms = e.last_access_ms.saturating_sub(60_000);
+            }
+        }
+        let _ = server.principal_counters("dave");  // fresh
+        let dropped = server.prune_stale_principals(30_000);
+        assert_eq!(dropped, 3);
+        let snap = server.stats_by_principal();
+        assert_eq!(snap.len(), 1);
+        assert!(snap.contains_key("dave"));
     }
 }
