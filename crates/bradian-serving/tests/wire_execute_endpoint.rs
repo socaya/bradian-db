@@ -1160,10 +1160,12 @@ async fn spiffe_strict_403_carries_typed_error_body() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bearer_401_and_role_403_stay_bare() {
-    // ADR 0426 scope: only the SPIFFE 403 gets a
-    // typed body. Bearer-token 401 keeps its
-    // bare response.
+async fn bearer_401_now_returns_typed_body_per_adr_0440() {
+    // ADR 0440 closes the ADR 0426 §Scope gap:
+    // bearer-token 401 now carries the same
+    // typed {code, message} envelope as the
+    // SPIFFE 403. Operators get a consistent
+    // body shape across all auth-path rejections.
     let (state, _audit_path, _dir) = make_state_with_sql();
     let app = router(state);
     let response = app.oneshot(
@@ -1177,9 +1179,9 @@ async fn bearer_401_and_role_403_stay_bare() {
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let bytes = to_bytes(response.into_body(), 4 * 1024).await.unwrap();
-    // Body is empty bytes — not a JSON envelope.
-    assert!(bytes.is_empty(),
-        "bearer 401 keeps its bare body per ADR 0426 §Scope; got {bytes:?}");
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("ADR 0440 — bearer 401 body is JSON");
+    assert_eq!(v["code"], "unauthorized");
 }
 
 // ---------- ADR 0427: URI length-cap ----------
@@ -1350,4 +1352,81 @@ async fn nginx_san_uri_single_value_still_works_as_before() {
     let entries = read_audit_lines(&audit_path);
     let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
     assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+// ---------- ADR 0440: typed JSON body for bearer 401 / non-admin 403 ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_bearer_returns_typed_unauthorized_body() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("401 body must be JSON");
+    assert_eq!(v["code"], "unauthorized");
+    assert!(v["message"].as_str().unwrap().contains("missing"),
+        "message explains the missing header; got {v:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_bearer_returns_typed_unauthorized_body() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", "Bearer not-the-registered-token-abcdef")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("401 body must be JSON");
+    assert_eq!(v["code"], "unauthorized");
+    assert!(v["message"].as_str().unwrap().contains("invalid"),
+        "message distinguishes invalid token from missing; got {v:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_admin_role_returns_typed_forbidden_body() {
+    use bradian_security::{Principal, Role};
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let analyst_token = "z".repeat(64);
+    state.api_tokens.register(&analyst_token, Principal {
+        id: "analyst".into(),
+        role: Role::Analyst,
+        ou_scope: vec![],
+    });
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {analyst_token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("403 body must be JSON");
+    assert_eq!(v["code"], "forbidden");
+    assert!(v["message"].as_str().unwrap().contains("administrator"),
+        "message explains required role; got {v:?}");
 }

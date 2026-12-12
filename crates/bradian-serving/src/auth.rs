@@ -15,11 +15,38 @@ pub async fn require_bootstrap_admin(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|value| !value.is_empty());
-    let mut principal = token
-        .and_then(|value| state.api_tokens.resolve(value))
-        .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
+    // ADR 0440 — bearer-missing and bearer-invalid
+    // both map to a typed 401 JSON body
+    // ({code:"unauthorized", message}) so clients
+    // see the same {code, message} shape as the
+    // SPIFFE 403 path (ADR 0427). The two sub-cases
+    // get distinct messages so operators can tell
+    // "no Authorization header" from "bad token"
+    // without introducing a second code the client
+    // would have to switch on.
+    let mut principal = match token {
+        None => return Err(crate::error::ApiErrorResponse {
+            status: StatusCode::UNAUTHORIZED,
+            body: crate::error::ApiError::new("unauthorized",
+                "missing Authorization: Bearer <token> header"),
+        }.into_response()),
+        Some(value) => match state.api_tokens.resolve(value) {
+            Some(p) => p,
+            None    => return Err(crate::error::ApiErrorResponse {
+                status: StatusCode::UNAUTHORIZED,
+                body: crate::error::ApiError::new("unauthorized",
+                    "invalid bearer token"),
+            }.into_response()),
+        },
+    };
     if !matches!(principal.role, bradian_security::Role::Administrator) {
-        return Err(StatusCode::FORBIDDEN.into_response());
+        // ADR 0440 — non-admin role → typed 403
+        // JSON body (matches the SPIFFE 403 shape).
+        return Err(crate::error::ApiErrorResponse {
+            status: StatusCode::FORBIDDEN,
+            body: crate::error::ApiError::new("forbidden",
+                "administrator role required"),
+        }.into_response());
     }
     // ADR 0400 + 0402 — trusted-upstream mTLS
     // principal override. When configured, read
