@@ -1319,3 +1319,84 @@ async fn audit_tail_uri_prefix_in_trims_whitespace() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![1, 2]);
 }
+
+// ---------- ADR 0432: negation filters ----------
+
+#[tokio::test]
+async fn audit_tail_ou_not_in_excludes_listed_roles() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("ops")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("sre")),
+        sample_entry_with_ou(4, "execute_rows", "dave",  None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_not_in=ops,sre")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    // ops + sre excluded. No-OU dave passes (absence
+    // can't satisfy the predicate either way; by
+    // convention negation treats absence as pass).
+    assert_eq!(ts, vec![1, 4],
+        "excludes ops + sre; analysts + no-OU remain; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_not_in_excludes_listed_zones() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/x/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://peer.cluster/ns/x/sa/bob")),
+        sample_entry_with_uri(3, "execute_rows", "carol", Some("spiffe://evil.example/x/attacker")),
+        sample_entry_with_uri(4, "execute_rows", "dave",  None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix_not_in=spiffe%3A%2F%2Fevil.example%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2, 4],
+        "excludes evil.example; cluster.local + peer + no-URI remain");
+}
+
+#[tokio::test]
+async fn audit_tail_positive_and_negation_compose_as_and() {
+    // ou_in=analysts,ops AND ou_not_in=ops →
+    // only analysts.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("ops")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("sre")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=analysts,ops&ou_not_in=ops")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}

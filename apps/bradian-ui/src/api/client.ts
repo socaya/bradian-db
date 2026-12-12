@@ -140,6 +140,12 @@ export const api = {
       /// union for federation dashboards that
       /// accept multiple trust zones.
       uri_prefix_in?: string;
+      /// ADR 0432 — comma-separated OU negation
+      /// (exclude listed roles).
+      ou_not_in?: string;
+      /// ADR 0432 — comma-separated URI prefix
+      /// negation (exclude listed zones).
+      uri_prefix_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -155,6 +161,8 @@ export const api = {
     if (filters.uri_prefix) params.set('uri_prefix', filters.uri_prefix);
     if (filters.ou_in) params.set('ou_in', filters.ou_in);
     if (filters.uri_prefix_in) params.set('uri_prefix_in', filters.uri_prefix_in);
+    if (filters.ou_not_in) params.set('ou_not_in', filters.ou_not_in);
+    if (filters.uri_prefix_not_in) params.set('uri_prefix_not_in', filters.uri_prefix_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

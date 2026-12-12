@@ -209,6 +209,21 @@ pub struct AuditTailParams {
     /// once. Preserves ADR 0429's single-value
     /// `uri_prefix`.
     pub uri_prefix_in: Option<String>,
+    /// ADR 0432 — comma-separated OU negation.
+    /// `ou_not_in=admins,ops` EXCLUDES entries
+    /// whose `principal_ou` is any of the listed
+    /// values. Entries without an OU are NOT
+    /// excluded by this filter alone (absence
+    /// can't satisfy a set membership predicate
+    /// either way — the matcher treats "not in
+    /// set" as pass).
+    pub ou_not_in: Option<String>,
+    /// ADR 0432 — comma-separated URI prefix
+    /// negation. `uri_prefix_not_in=spiffe://evil/`
+    /// EXCLUDES entries whose `principal_uri`
+    /// starts with any of the listed prefixes.
+    /// Entries without a URI are NOT excluded.
+    pub uri_prefix_not_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -343,6 +358,16 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        ou_not_in: params.ou_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
+        uri_prefix_not_in: params.uri_prefix_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -389,6 +414,9 @@ struct AuditTailFilters {
     ou_in:         Option<Vec<String>>,
     /// ADR 0431 — pre-parsed URI prefix union.
     uri_prefix_in: Option<Vec<String>>,
+    /// ADR 0432 — negation sets.
+    ou_not_in:         Option<Vec<String>>,
+    uri_prefix_not_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -472,6 +500,18 @@ impl AuditTailFilters {
             match entry.principal_uri.as_deref() {
                 Some(u) if prefixes.iter().any(|p| u.starts_with(p.as_str())) => {}
                 _ => return false,
+            }
+        }
+        if let Some(set) = &self.ou_not_in {
+            if let Some(o) = entry.principal_ou.as_deref() {
+                if set.iter().any(|v| v == o) { return false; }
+            }
+        }
+        if let Some(prefixes) = &self.uri_prefix_not_in {
+            if let Some(u) = entry.principal_uri.as_deref() {
+                if prefixes.iter().any(|p| u.starts_with(p.as_str())) {
+                    return false;
+                }
             }
         }
         true
