@@ -253,6 +253,13 @@ pub struct AuditTailParams {
     /// via `uri_prefix` would also match
     /// `.../alice-admin`; `uri_eq` won't).
     pub uri_eq: Option<String>,
+    /// ADR 0437 — exact-match URI negation.
+    /// EXCLUDES entries whose `principal_uri`
+    /// equals the configured value. Entries
+    /// without a URI are NOT excluded (same
+    /// absence-is-pass convention as the ADR
+    /// 0432 negations).
+    pub uri_not_eq: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -401,6 +408,7 @@ async fn audit_tail(
         require_ou:          params.require_ou.unwrap_or(false),
         require_uri:         params.require_uri.unwrap_or(false),
         uri_eq:              params.uri_eq,
+        uri_not_eq:          params.uri_not_eq,
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -458,6 +466,8 @@ struct AuditTailFilters {
     require_uri: bool,
     /// ADR 0436 — exact URI match.
     uri_eq:      Option<String>,
+    /// ADR 0437 — exact URI negation.
+    uri_not_eq:  Option<String>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -570,6 +580,11 @@ impl AuditTailFilters {
         }
         if let Some(uri) = &self.uri_eq {
             if entry.principal_uri.as_deref() != Some(uri.as_str()) {
+                return false;
+            }
+        }
+        if let Some(uri) = &self.uri_not_eq {
+            if entry.principal_uri.as_deref() == Some(uri.as_str()) {
                 return false;
             }
         }

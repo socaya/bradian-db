@@ -162,6 +162,9 @@ export const api = {
       /// `uri_prefix` for single-identity
       /// lookups.
       uri_eq?: string;
+      /// ADR 0437 — exact-match URI negation.
+      /// Excludes the one identity.
+      uri_not_eq?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -183,6 +186,7 @@ export const api = {
     if (filters.require_ou) params.set('require_ou', 'true');
     if (filters.require_uri) params.set('require_uri', 'true');
     if (filters.uri_eq) params.set('uri_eq', filters.uri_eq);
+    if (filters.uri_not_eq) params.set('uri_not_eq', filters.uri_not_eq);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

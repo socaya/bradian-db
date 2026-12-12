@@ -1665,3 +1665,54 @@ async fn audit_tail_uri_eq_excludes_entries_without_uri() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![2]);
 }
+
+// ---------- ADR 0437: uri_not_eq exact-match negation ----------
+
+#[tokio::test]
+async fn audit_tail_uri_not_eq_excludes_only_the_matching_identity() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/db/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://cluster.local/ns/db/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_not_eq=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "uri_not_eq excludes exactly alice; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_not_eq_preserves_no_uri_entries() {
+    // Same absence-is-pass convention as the
+    // ADR 0432 negations.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/db/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_not_eq=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "bearer-only entry passes the negation; got {ts:?}");
+}
