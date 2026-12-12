@@ -66,14 +66,27 @@ pub async fn require_bootstrap_admin(
                         // ssl-client-san-uri).
                         match parse_subject_dn_full(raw) {
                             Some(d) => {
+                                // ADR 0421 single-value / ADR
+                                // 0435 multi-value: pick the
+                                // FIRST non-empty entry when
+                                // nginx forwards a
+                                // comma-separated SAN list.
+                                // Per nginx convention (if
+                                // configured with
+                                // `$ssl_client_san`) the
+                                // first is the primary
+                                // identity.
                                 let uri = state.trusted_san_uri_header.read()
                                     .as_ref()
                                     .and_then(|cfg|
                                         HeaderName::try_from(cfg.name.as_str()).ok()
                                             .and_then(|hn| request.headers().get(&hn).cloned()))
-                                    .and_then(|v| v.to_str().ok().map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string));
+                                    .and_then(|v| v.to_str().ok().map(|s| s.to_string()))
+                                    .and_then(|raw| {
+                                        raw.split(',')
+                                            .map(|p| p.trim().to_string())
+                                            .find(|s| !s.is_empty())
+                                    });
                                 (Some(d.cn.clone()),
                                     Some(XfccDetails { cn: d.cn, ou: d.ou, uri }))
                             }

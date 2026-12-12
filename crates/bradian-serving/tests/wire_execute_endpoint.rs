@@ -1286,3 +1286,68 @@ async fn spiffe_strict_mode_does_not_write_suppressed_audit() {
     assert!(!entries.iter().any(|e| e["action"] == "spiffe_suppressed"),
         "strict mode must NOT also write spiffe_suppressed; got {entries:?}");
 }
+
+// ---------- ADR 0435: multi-value SAN URIs ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_multi_value_picks_first_non_empty_entry() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice,OU=analysts"),
+            // nginx $ssl_client_san can emit CSV:
+            // primary first, then additional SANs.
+            ("ssl-client-san-uri",
+             "spiffe://cluster.local/ns/db/sa/alice, DNS:alice.internal"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
+        "first SAN entry wins; got {}", e["principal_uri"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_multi_value_skips_leading_empty_entries() {
+    // Pathological but possible: ", URI, URI2"
+    // (an empty leading entry from stray comma).
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             ", , spiffe://cluster.local/ns/db/sa/alice, DNS:alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_single_value_still_works_as_before() {
+    // Backward-compat: a header with no comma
+    // still yields the entire trimmed value.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri", "  spiffe://cluster.local/ns/db/sa/alice  "),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
