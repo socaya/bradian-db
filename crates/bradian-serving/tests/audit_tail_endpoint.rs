@@ -1065,3 +1065,93 @@ async fn audit_tail_ou_filter_combines_with_principal_filter() {
     assert_eq!(ts, vec![1],
         "principal=alice AND ou=analysts should narrow to one entry");
 }
+
+// ---------- ADR 0429: filter by URI prefix ----------
+
+fn sample_entry_with_uri(ts: i64, action: &str, principal: &str, uri: Option<&str>) -> AuditEntry {
+    let mut e = sample_entry_as(ts, action, principal);
+    e.principal_uri = uri.map(String::from);
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_filter_narrows_to_trust_zone() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/db/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://cluster.local/ns/db/sa/bob")),
+        sample_entry_with_uri(3, "execute_rows", "carol", Some("spiffe://other.example/external/svc")),
+        sample_entry_with_uri(4, "execute_rows", "dave",  None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix=spiffe%3A%2F%2Fcluster.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2],
+        "cluster.local trust-zone narrow returns only its members; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_filter_excludes_entries_without_uri() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", None),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://cluster.local/ns/db/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix=spiffe%3A%2F%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "no-URI entries must not match a uri_prefix filter");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_filter_combines_with_ou_filter() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        {
+            let mut e = sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/db/sa/alice"));
+            e.principal_ou = Some("analysts".into()); e
+        },
+        {
+            let mut e = sample_entry_with_uri(2, "execute_rows", "bob", Some("spiffe://cluster.local/ns/db/sa/bob"));
+            e.principal_ou = Some("ops".into()); e
+        },
+        {
+            let mut e = sample_entry_with_uri(3, "execute_rows", "carol", Some("spiffe://other.example/svc"));
+            e.principal_ou = Some("analysts".into()); e
+        },
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix=spiffe%3A%2F%2Fcluster.local%2F&ou=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "uri_prefix=cluster.local AND ou=analysts narrows to one entry; got {ts:?}");
+}

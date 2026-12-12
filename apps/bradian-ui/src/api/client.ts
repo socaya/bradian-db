@@ -126,6 +126,11 @@ export const api = {
       /// principal_ou == ou. Entries without an
       /// OU (pre-ADR 0416) are excluded.
       ou?: string;
+      /// ADR 0429 — prefix-match on
+      /// principal_uri. Typical use:
+      /// "spiffe://cluster.local/" to scope
+      /// dashboards to a trust zone.
+      uri_prefix?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -138,6 +143,7 @@ export const api = {
     if (filters.before) params.set('before', filters.before);
     if (filters.after) params.set('after', filters.after);
     if (filters.ou) params.set('ou', filters.ou);
+    if (filters.uri_prefix) params.set('uri_prefix', filters.uri_prefix);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

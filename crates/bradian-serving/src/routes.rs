@@ -180,6 +180,15 @@ pub struct AuditTailParams {
     /// bearer-only requests) are excluded.
     /// Combines with the other filters as AND.
     pub ou: Option<String>,
+    /// ADR 0429 — prefix-match filter on
+    /// `principal_uri`. Matches entries whose
+    /// URI starts with the configured value
+    /// (typical use: `spiffe://cluster.local/`
+    /// to scope to your trust zone, or
+    /// `spiffe://cluster.local/ns/db/` to narrow
+    /// further). Entries without a URI are
+    /// excluded.
+    pub uri_prefix: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -302,7 +311,8 @@ async fn audit_tail(
         after_ms:  params.after_ms,
         before_cursor,
         after_cursor,
-        ou:        params.ou,
+        ou:         params.ou,
+        uri_prefix: params.uri_prefix,
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -343,6 +353,8 @@ struct AuditTailFilters {
     /// only matches entries with
     /// `principal_ou == Some("analysts")`.
     ou:            Option<String>,
+    /// ADR 0429 — URI prefix filter.
+    uri_prefix:    Option<String>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -408,6 +420,12 @@ impl AuditTailFilters {
         if let Some(ou) = &self.ou {
             if entry.principal_ou.as_deref() != Some(ou.as_str()) {
                 return false;
+            }
+        }
+        if let Some(prefix) = &self.uri_prefix {
+            match entry.principal_uri.as_deref() {
+                Some(u) if u.starts_with(prefix.as_str()) => {}
+                _ => return false,
             }
         }
         true
