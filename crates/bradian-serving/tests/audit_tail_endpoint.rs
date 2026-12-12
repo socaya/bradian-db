@@ -984,3 +984,84 @@ async fn audit_tail_file_size_stable_across_pure_reads() {
         &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(v1["file_size"], v2["file_size"]);
 }
+
+// ---------- ADR 0420: filter by OU ----------
+
+fn sample_entry_with_ou(ts: i64, action: &str, principal: &str, ou: Option<&str>) -> AuditEntry {
+    let mut e = sample_entry_as(ts, action, principal);
+    e.principal_ou = ou.map(String::from);
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_ou_filter_narrows_to_just_that_role() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob", Some("ops")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("analysts")),
+        sample_entry_with_ou(4, "execute_rows", "dave", None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "only analysts entries should remain; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_filter_excludes_entries_without_ou() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", None),
+        sample_entry_with_ou(2, "execute_rows", "bob", Some("analysts")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "no-OU entries must not match an ou=... filter");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_filter_combines_with_principal_filter() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob", Some("analysts")),
+        sample_entry_with_ou(3, "execute_rows", "alice", Some("ops")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=alice&ou=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "principal=alice AND ou=analysts should narrow to one entry");
+}

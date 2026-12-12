@@ -121,6 +121,11 @@ export const api = {
       after_ms?: number;
       before?: string;
       after?: string;
+      /// ADR 0420 — exact-match OU filter.
+      /// Narrows to entries with
+      /// principal_ou == ou. Entries without an
+      /// OU (pre-ADR 0416) are excluded.
+      ou?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -132,6 +137,7 @@ export const api = {
     if (filters.after_ms !== undefined) params.set('after_ms', String(filters.after_ms));
     if (filters.before) params.set('before', filters.before);
     if (filters.after) params.set('after', filters.after);
+    if (filters.ou) params.set('ou', filters.ou);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

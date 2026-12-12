@@ -150,6 +150,12 @@ pub struct AuditTailParams {
     /// ADR 0401 — opaque forward cursor (same
     /// shape as `before`). Prefer over `after_ms`.
     pub after: Option<String>,
+    /// ADR 0420 — exact-match OU filter. Matches
+    /// entries whose `principal_ou == Some(ou)`;
+    /// entries without an OU (pre-ADR 0416 /
+    /// bearer-only requests) are excluded.
+    /// Combines with the other filters as AND.
+    pub ou: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -272,6 +278,7 @@ async fn audit_tail(
         after_ms:  params.after_ms,
         before_cursor,
         after_cursor,
+        ou:        params.ou,
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -308,6 +315,10 @@ struct AuditTailFilters {
     /// compare `(timestamp_ms, line_offset)` pairs.
     before_cursor: Option<AuditCursor>,
     after_cursor:  Option<AuditCursor>,
+    /// ADR 0420 — OU filter. `Some("analysts")`
+    /// only matches entries with
+    /// `principal_ou == Some("analysts")`.
+    ou:            Option<String>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -369,6 +380,11 @@ impl AuditTailFilters {
             if !(entry.timestamp_ms > c.ts_ms
                 || (entry.timestamp_ms == c.ts_ms && offset > c.offset))
             { return false; }
+        }
+        if let Some(ou) = &self.ou {
+            if entry.principal_ou.as_deref() != Some(ou.as_str()) {
+                return false;
+            }
         }
         true
     }
