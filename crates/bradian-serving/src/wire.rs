@@ -475,6 +475,33 @@ pub(crate) struct PrincipalRegistry {
     evictions: u64,
 }
 
+/// ADR 0409 — age-distribution snapshot of the
+/// per-principal registry. Used by
+/// `WireServer::stats_prometheus` to emit
+/// `bradian_principal_age_ms_{max,p50,p95}` gauges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrincipalAgeStats {
+    pub(crate) count:       u64,
+    pub(crate) max_age_ms:  u64,
+    pub(crate) p50_age_ms:  u64,
+    pub(crate) p95_age_ms:  u64,
+}
+
+/// ADR 0410 — final counters of a principal the
+/// registry just dropped. `WireServer` writes a
+/// `principal_evicted` audit entry per instance,
+/// AFTER releasing the registry mutex, so the
+/// operator trail of what a short-lived principal
+/// did survives the eviction.
+#[derive(Clone, Debug)]
+pub(crate) struct EvictedPrincipal {
+    pub(crate) name:          String,
+    pub(crate) cause:         &'static str, // "lru" or "ttl"
+    pub(crate) executes_ok:   u64,
+    pub(crate) executes_err:  u64,
+    pub(crate) last_access_ms: i64,
+}
+
 pub(crate) struct PrincipalEntry {
     pub(crate) counters: Arc<ServerCounters>,
     /// ADR 0406 — monotonic counter used by the LRU
@@ -506,41 +533,70 @@ impl PrincipalRegistry {
     }
     pub(crate) fn cap(&self) -> usize { self.cap }
     pub(crate) fn evictions(&self) -> u64 { self.evictions }
-    pub(crate) fn get_or_insert(&mut self, who: &str) -> Arc<ServerCounters> {
+    pub(crate) fn get_or_insert(&mut self, who: &str)
+        -> (Arc<ServerCounters>, Option<EvictedPrincipal>)
+    {
         self.next_token = self.next_token.saturating_add(1);
         let token = self.next_token;
         let now_ms = wall_clock_ms();
         if let Some(e) = self.entries.get_mut(who) {
-            // Hit: bump the access token so this entry
-            // becomes the most-recently-used. O(1).
             e.access_token = token;
             e.last_access_ms = now_ms;
-            return e.counters.clone();
+            return (e.counters.clone(), None);
         }
-        if self.entries.len() >= self.cap {
-            // Miss + full: evict the least-recently-
-            // used entry (the one with the smallest
-            // access_token). O(n) scan; acceptable
-            // because eviction is a cold path.
+        let evicted = if self.entries.len() >= self.cap {
+            // Miss + full: evict the LRU entry.
+            // Snapshot its final counters BEFORE
+            // removal so the audit trail doesn't lose
+            // them.
             if let Some(min_key) = self.entries.iter()
                 .min_by_key(|(_, e)| e.access_token)
                 .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&min_key);
-                // ADR 0382 — bump AFTER removal so a
-                // reader sees `evictions >= N` only
-                // when at least N principals were
-                // truly dropped.
+                let e = self.entries.remove(&min_key).unwrap();
                 self.evictions = self.evictions.saturating_add(1);
-            }
-        }
+                Some(EvictedPrincipal {
+                    name:           min_key,
+                    cause:          "lru",
+                    executes_ok:    e.counters.executes_ok.load(std::sync::atomic::Ordering::SeqCst),
+                    executes_err:   e.counters.executes_err.load(std::sync::atomic::Ordering::SeqCst),
+                    last_access_ms: e.last_access_ms,
+                })
+            } else { None }
+        } else { None };
         let c = Arc::new(ServerCounters::default());
         self.entries.insert(who.to_string(), PrincipalEntry {
             counters: c.clone(),
             access_token: token,
             last_access_ms: now_ms,
         });
-        c
+        (c, evicted)
+    }
+
+    /// ADR 0409 — age-distribution snapshot for the
+    /// current entries. Returns (count, max_age_ms,
+    /// p50_age_ms, p95_age_ms) where age is
+    /// `now_ms - entry.last_access_ms`. Empty registry
+    /// returns all-zero. p95 rounds UP to the next
+    /// observation (floor(len * 0.95)-th in a sorted
+    /// ascending window) so a 10-entry registry's p95
+    /// is the 10th entry (index 9). O(n log n) in the
+    /// entry count — called from the metrics scrape
+    /// path, not the hot path.
+    pub(crate) fn age_stats(&self, now_ms: i64) -> PrincipalAgeStats {
+        if self.entries.is_empty() {
+            return PrincipalAgeStats::default();
+        }
+        let mut ages: Vec<u64> = self.entries.values()
+            .map(|e| (now_ms - e.last_access_ms).max(0) as u64)
+            .collect();
+        ages.sort_unstable();
+        let len = ages.len();
+        let max_age_ms = *ages.last().unwrap_or(&0);
+        let p50_age_ms = ages[len / 2];
+        let p95_idx = ((len as f64) * 0.95).floor() as usize;
+        let p95_age_ms = ages[p95_idx.min(len - 1)];
+        PrincipalAgeStats { count: len as u64, max_age_ms, p50_age_ms, p95_age_ms }
     }
 
     /// ADR 0407 — drop every entry whose
@@ -550,17 +606,26 @@ impl PrincipalRegistry {
     /// cap-overflow path uses (ADR 0382
     /// `bradian_principal_evictions_total` surface
     /// is preserved).
-    pub(crate) fn prune_older_than(&mut self, threshold_ms: i64) -> u64 {
+    pub(crate) fn prune_older_than(&mut self, threshold_ms: i64)
+        -> Vec<EvictedPrincipal>
+    {
         let to_remove: Vec<String> = self.entries.iter()
             .filter(|(_, e)| e.last_access_ms < threshold_ms)
             .map(|(k, _)| k.clone())
             .collect();
-        let n = to_remove.len() as u64;
+        let mut out = Vec::with_capacity(to_remove.len());
         for k in to_remove {
-            self.entries.remove(&k);
+            let e = self.entries.remove(&k).unwrap();
             self.evictions = self.evictions.saturating_add(1);
+            out.push(EvictedPrincipal {
+                name:           k,
+                cause:          "ttl",
+                executes_ok:    e.counters.executes_ok.load(std::sync::atomic::Ordering::SeqCst),
+                executes_err:   e.counters.executes_err.load(std::sync::atomic::Ordering::SeqCst),
+                last_access_ms: e.last_access_ms,
+            });
         }
-        n
+        out
     }
 }
 
@@ -903,7 +968,28 @@ impl WireServer {
     pub fn prune_stale_principals(&self, max_age_ms: u64) -> u64 {
         let now_ms = wall_clock_ms();
         let threshold_ms = now_ms.saturating_sub(max_age_ms as i64);
-        self.per_principal.lock().prune_older_than(threshold_ms)
+        let evicted = self.per_principal.lock().prune_older_than(threshold_ms);
+        // ADR 0410 — write audit records OUTSIDE the
+        // registry mutex so the fsync cost doesn't
+        // block hot-path lookups.
+        let n = evicted.len() as u64;
+        for ep in &evicted {
+            self.record_principal_evicted(ep);
+        }
+        n
+    }
+
+    /// ADR 0409 — (count, max_age_ms, p50_age_ms,
+    /// p95_age_ms) snapshot of how long tracked
+    /// principals have been idle. Operators watching
+    /// `bradian_principal_age_ms_max` can decide
+    /// whether to raise `max_age_ms` on their
+    /// scheduled `prune_stale_principals` call OR to
+    /// lower it if the tail is lingering too long.
+    pub fn principal_age_stats(&self) -> (u64, u64, u64, u64) {
+        let now_ms = wall_clock_ms();
+        let s = self.per_principal.lock().age_stats(now_ms);
+        (s.count, s.max_age_ms, s.p50_age_ms, s.p95_age_ms)
     }
 
     /// ADR 0374 — snapshot of the server's cumulative
@@ -973,8 +1059,35 @@ impl WireServer {
     /// ADR 0379 — look up (or insert) the per-principal
     /// counters for `who`. Called on the Execute hot
     /// path before every counter bump.
+    ///
+    /// ADR 0410 — if the LRU cap-overflow path
+    /// evicts a principal, write a terminal
+    /// `principal_evicted` audit record (OUTSIDE
+    /// the registry mutex) so the operator trail
+    /// preserves that principal's final counters.
     fn principal_counters(&self, who: &str) -> Arc<ServerCounters> {
-        self.per_principal.lock().get_or_insert(who)
+        let (c, evicted) = self.per_principal.lock().get_or_insert(who);
+        if let Some(ep) = evicted {
+            self.record_principal_evicted(&ep);
+        }
+        c
+    }
+
+    /// ADR 0410 — audit the terminal state of an
+    /// evicted principal. Writes an entry whose
+    /// `principal_id` is the EVICTED name (not the
+    /// bootstrap-admin or the inserter) so operators
+    /// can query the audit log by principal for the
+    /// last word on what they did.
+    fn record_principal_evicted(&self, ep: &EvictedPrincipal) {
+        self.audit_record(ep.name.as_str(), WireAuditFields {
+            action: "principal_evicted",
+            target: format!("cause={}", ep.cause),
+            detail: Some(format!(
+                "executes_ok={} executes_err={} last_access_ms={}",
+                ep.executes_ok, ep.executes_err, ep.last_access_ms)),
+            ..Default::default()
+        });
     }
 
     /// ADR 0385 — `(body, content_type)` tuple ready to
@@ -1086,6 +1199,27 @@ impl WireServer {
              # TYPE bradian_principal_cap gauge\n\
              bradian_principal_cap {}",
             cap);
+        // ADR 0409 — age-distribution gauges. Operators
+        // comparing max/p95 against their TTL policy
+        // (ADR 0407 prune_stale_principals max_age_ms)
+        // can decide whether to raise or lower the
+        // threshold.
+        let age = self.per_principal.lock().age_stats(wall_clock_ms());
+        let _ = writeln!(out,
+            "# HELP bradian_principal_age_ms_max oldest tracked principal's idle time in ms\n\
+             # TYPE bradian_principal_age_ms_max gauge\n\
+             bradian_principal_age_ms_max {}",
+            age.max_age_ms);
+        let _ = writeln!(out,
+            "# HELP bradian_principal_age_ms_p50 median tracked principal idle time in ms\n\
+             # TYPE bradian_principal_age_ms_p50 gauge\n\
+             bradian_principal_age_ms_p50 {}",
+            age.p50_age_ms);
+        let _ = writeln!(out,
+            "# HELP bradian_principal_age_ms_p95 95th-percentile tracked principal idle time in ms\n\
+             # TYPE bradian_principal_age_ms_p95 gauge\n\
+             bradian_principal_age_ms_p95 {}",
+            age.p95_age_ms);
         // ADR 0381 — per-principal counters. Separate
         // metric names from the aggregates above so a
         // scraper summing both doesn't double-count.
@@ -5668,6 +5802,52 @@ mod tests {
         assert_eq!(dropped, 0);
         assert_eq!(server.principal_evictions(), 0);
         assert_eq!(server.stats_by_principal().len(), 2);
+    }
+
+    // ---------- ADR 0409: principal-age gauge ----------
+
+    #[test]
+    fn principal_age_stats_reports_zero_on_empty_registry() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let (count, max_ms, p50_ms, p95_ms) = server.principal_age_stats();
+        assert_eq!((count, max_ms, p50_ms, p95_ms), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn principal_age_stats_reflects_backdated_entries() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        for who in ["alice", "bob", "carol"] {
+            let _ = server.principal_counters(who);
+        }
+        // Backdate alice by 1s, bob by 2s, carol by 3s.
+        {
+            let mut g = server.per_principal.lock();
+            g.entries.get_mut("alice").unwrap().last_access_ms -= 1_000;
+            g.entries.get_mut("bob").unwrap().last_access_ms   -= 2_000;
+            g.entries.get_mut("carol").unwrap().last_access_ms -= 3_000;
+        }
+        let (count, max_ms, _p50_ms, _p95_ms) = server.principal_age_stats();
+        assert_eq!(count, 3);
+        assert!((3_000..=3_500).contains(&max_ms),
+            "max age should be near 3000ms; got {max_ms}");
+    }
+
+    #[test]
+    fn principal_age_stats_surfaces_in_prometheus_scrape() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let _ = server.principal_counters("alice");
+        {
+            let mut g = server.per_principal.lock();
+            g.entries.get_mut("alice").unwrap().last_access_ms -= 5_000;
+        }
+        let scrape = server.stats_prometheus();
+        assert!(scrape.contains("bradian_principal_age_ms_max"),
+            "scrape should include the max gauge; got {scrape}");
+        assert!(scrape.contains("bradian_principal_age_ms_p50"));
+        assert!(scrape.contains("bradian_principal_age_ms_p95"));
     }
 
     #[test]

@@ -294,3 +294,56 @@ async fn audit_principal_id_matches_session_authenticated_identity() {
         }
     }
 }
+
+// ---------- ADR 0410: principal_evicted audit entry ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lru_eviction_writes_principal_evicted_audit_entry() {
+    // cap=2; insert alice, bob, carol; alice must be
+    // evicted AND an audit `principal_evicted`
+    // entry with cause=lru must appear under
+    // principal_id="alice".
+    let (_dir, _engine) = fresh_engine();
+    let logdir = tempdir().unwrap();
+    let log_path = logdir.path().join("audit.log");
+    let audit = Arc::new(AuditLog::open(log_path.clone()).unwrap());
+    let server = {
+        let (_d, e) = fresh_engine();
+        std::mem::forget(_d);
+        WireServer::new(e)
+            .with_audit_log(audit)
+            .with_max_tracked_principals(2)
+    };
+    // Drive each principal through a live Execute so
+    // the per-principal counters get real values
+    // (executes_ok = 1 each).
+    for principal in ["alice", "bob", "carol"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s = server.clone();
+        let p = principal.to_string();
+        let server_handle = tokio::spawn(async move {
+            s.serve_one_as(&listener, p).await
+        });
+        let mut client = WireClient::connect(addr, principal).await.unwrap();
+        let _ = client.execute("SELECT id FROM t.public.items WHERE id = 1").await.unwrap();
+        client.bye().await.unwrap();
+        let _ = server_handle.await.unwrap();
+    }
+    wait_until(&server, |s| s.principal_evictions() == 1).await;
+
+    let entries = read_audit(&log_path);
+    let evicted = entries.iter()
+        .find(|e| e["action"] == "principal_evicted"
+             && e["principal_id"] == "alice")
+        .unwrap_or_else(|| panic!(
+            "expected a principal_evicted audit entry for alice; got {:#?}",
+            entries.iter().map(|e| (
+                e["action"].as_str().unwrap_or(""),
+                e["principal_id"].as_str().unwrap_or(""),
+            )).collect::<Vec<_>>()));
+    assert_eq!(evicted["target"], "cause=lru");
+    let detail = evicted["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("executes_ok=1"),
+        "detail should carry final counters; got {detail}");
+}
