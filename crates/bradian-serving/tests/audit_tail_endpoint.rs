@@ -1574,3 +1574,94 @@ async fn audit_tail_require_false_preserves_default_behaviour() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![1, 2]);
 }
+
+// ---------- ADR 0436: uri_eq exact-match filter ----------
+
+#[tokio::test]
+async fn audit_tail_uri_eq_matches_only_exact_identity() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/db/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "alice-admin", Some("spiffe://cluster.local/ns/db/sa/alice-admin")),
+        sample_entry_with_uri(3, "execute_rows", "bob",   Some("spiffe://cluster.local/ns/db/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_eq=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "uri_eq=alice matches ONLY alice (not alice-admin); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_eq_vs_uri_prefix_shows_the_footgun() {
+    // uri_prefix without a trailing slash is a
+    // footgun: it'd match both /alice and
+    // /alice-admin. uri_eq is strict.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/alice")),
+        sample_entry_with_uri(2, "execute_rows", "admin", Some("spiffe://cluster.local/alice-admin")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // uri_prefix without trailing slash would
+    // match BOTH (the footgun ADR 0436 addresses).
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix=spiffe%3A%2F%2Fcluster.local%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts_prefix: Vec<i64> = v1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts_prefix, vec![1, 2],
+        "uri_prefix without trailing slash matches both — the footgun");
+
+    // uri_eq matches exactly one.
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_eq=spiffe%3A%2F%2Fcluster.local%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts_eq: Vec<i64> = v2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts_eq, vec![1],
+        "uri_eq matches exactly one; disambiguates where prefix can't");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_eq_excludes_entries_without_uri() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", None),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://cluster.local/ns/db/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_eq=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Fbob")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2]);
+}

@@ -157,6 +157,11 @@ export const api = {
       /// ADR 0434 — when true, exclude entries
       /// whose `principal_uri` is absent.
       require_uri?: boolean;
+      /// ADR 0436 — exact-match URI filter.
+      /// Avoids the trailing-slash footgun of
+      /// `uri_prefix` for single-identity
+      /// lookups.
+      uri_eq?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -177,6 +182,7 @@ export const api = {
     if (filters.ou_case_insensitive) params.set('ou_case_insensitive', 'true');
     if (filters.require_ou) params.set('require_ou', 'true');
     if (filters.require_uri) params.set('require_uri', 'true');
+    if (filters.uri_eq) params.set('uri_eq', filters.uri_eq);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

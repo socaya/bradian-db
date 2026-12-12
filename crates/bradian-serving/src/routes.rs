@@ -244,6 +244,15 @@ pub struct AuditTailParams {
     /// operators drop bearer-only entries from
     /// a SPIFFE-shaped dashboard.
     pub require_uri: Option<bool>,
+    /// ADR 0436 — exact-match URI filter.
+    /// Matches entries whose `principal_uri ==
+    /// Some(uri_eq)`. Avoids the trailing-slash
+    /// footgun of using `uri_prefix` for an
+    /// exact identity match (e.g.
+    /// `spiffe://cluster.local/ns/db/sa/alice`
+    /// via `uri_prefix` would also match
+    /// `.../alice-admin`; `uri_eq` won't).
+    pub uri_eq: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -391,6 +400,7 @@ async fn audit_tail(
         ou_case_insensitive: params.ou_case_insensitive.unwrap_or(false),
         require_ou:          params.require_ou.unwrap_or(false),
         require_uri:         params.require_uri.unwrap_or(false),
+        uri_eq:              params.uri_eq,
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -446,6 +456,8 @@ struct AuditTailFilters {
     /// ADR 0434 — existence predicates.
     require_ou:  bool,
     require_uri: bool,
+    /// ADR 0436 — exact URI match.
+    uri_eq:      Option<String>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -555,6 +567,11 @@ impl AuditTailFilters {
         }
         if self.require_uri && entry.principal_uri.is_none() {
             return false;
+        }
+        if let Some(uri) = &self.uri_eq {
+            if entry.principal_uri.as_deref() != Some(uri.as_str()) {
+                return false;
+            }
         }
         true
     }
