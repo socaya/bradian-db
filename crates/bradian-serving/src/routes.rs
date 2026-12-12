@@ -268,6 +268,14 @@ pub struct AuditTailParams {
     /// ADR 0430 `ou_in` and ADR 0431
     /// `uri_prefix_in`.
     pub uri_eq_in: Option<String>,
+    /// ADR 0439 — comma-separated union of
+    /// exact-match URI negations. EXCLUDES
+    /// entries whose `principal_uri` is
+    /// byte-equal to one of the configured
+    /// values. Entries without a URI are NOT
+    /// excluded (absence-is-pass, matching
+    /// ADR 0432 / 0437 negations).
+    pub uri_not_eq_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -422,6 +430,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_not_eq_in: params.uri_not_eq_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -482,7 +495,9 @@ struct AuditTailFilters {
     /// ADR 0437 — exact URI negation.
     uri_not_eq:  Option<String>,
     /// ADR 0438 — pre-parsed exact URI union set.
-    uri_eq_in:   Option<Vec<String>>,
+    uri_eq_in:     Option<Vec<String>>,
+    /// ADR 0439 — pre-parsed exact URI negation set.
+    uri_not_eq_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -607,6 +622,11 @@ impl AuditTailFilters {
             match entry.principal_uri.as_deref() {
                 Some(u) if set.iter().any(|v| v.as_str() == u) => {}
                 _ => return false,
+            }
+        }
+        if let Some(set) = &self.uri_not_eq_in {
+            if let Some(u) = entry.principal_uri.as_deref() {
+                if set.iter().any(|v| v.as_str() == u) { return false; }
             }
         }
         true

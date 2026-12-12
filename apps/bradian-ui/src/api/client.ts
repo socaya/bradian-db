@@ -170,6 +170,11 @@ export const api = {
       /// `principal_uri` is present and
       /// byte-equal to one of the listed values.
       uri_eq_in?: string;
+      /// ADR 0439 — comma-separated union of
+      /// exact-match URI negations. Excludes
+      /// listed identities; absent-URI entries
+      /// pass (absence-is-pass).
+      uri_not_eq_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -193,6 +198,7 @@ export const api = {
     if (filters.uri_eq) params.set('uri_eq', filters.uri_eq);
     if (filters.uri_not_eq) params.set('uri_not_eq', filters.uri_not_eq);
     if (filters.uri_eq_in) params.set('uri_eq_in', filters.uri_eq_in);
+    if (filters.uri_not_eq_in) params.set('uri_not_eq_in', filters.uri_not_eq_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
