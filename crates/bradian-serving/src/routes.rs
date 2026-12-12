@@ -107,6 +107,17 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_spiffe_rejected_total requests rejected by the ADR 0422 SPIFFE strict-mode gate\n\
          # TYPE bradian_spiffe_rejected_total counter\n\
          bradian_spiffe_rejected_total {spiffe_rejected}\n"));
+    // ADR 0425 — fail-soft suppression counter.
+    // Independent from the rejection counter so
+    // operators can compare the two to gauge how
+    // much pressure they'd absorb if they flipped
+    // to strict mode (ADR 0422).
+    let spiffe_suppressed = state.spiffe_suppressed_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_spiffe_suppressed_total URIs dropped by the ADR 0418 fail-soft trust-domain gate (request still served)\n\
+         # TYPE bradian_spiffe_suppressed_total counter\n\
+         bradian_spiffe_suppressed_total {spiffe_suppressed}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],

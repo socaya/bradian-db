@@ -142,6 +142,13 @@ pub async fn require_bootstrap_admin(
                                     }
                                     return Err(StatusCode::FORBIDDEN);
                                 }
+                                // ADR 0425 — fail-soft
+                                // suppression also bumps a
+                                // counter so operators see
+                                // when the default mode is
+                                // dropping URIs silently.
+                                state.spiffe_suppressed_total
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 d.uri = None;
                             }
                         }

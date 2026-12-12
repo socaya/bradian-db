@@ -1054,3 +1054,74 @@ async fn spiffe_rejected_counter_stays_zero_when_no_rejections() {
     assert!(body.contains("bradian_spiffe_rejected_total 0"),
         "counter should stay at 0 when no rejections fired; body=\n{body}");
 }
+
+// ---------- ADR 0425: spiffe_suppressed counter ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_suppressed_counter_bumps_on_fail_soft_drop() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    // Default mode (no set_reject_on_spiffe_mismatch).
+    let app = router(state);
+    for _ in 0..3 {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert",
+                    r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+                .body(axum::body::Body::from(
+                    r#"{"sql":"SELECT 1"}"#.to_string(),
+                )).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK,
+            "fail-soft serves the request");
+    }
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_suppressed_total 3"),
+        "counter should be at 3 after three suppressed URIs; body=\n{body}");
+    // Rejection counter stays at 0 under fail-soft.
+    assert!(body.contains("bradian_spiffe_rejected_total 0"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_suppressed_stays_zero_in_strict_mode() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    // Mismatched URI → 403 (rejection, not suppress).
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    // Rejection bumped, suppression stays at 0.
+    assert!(body.contains("bradian_spiffe_rejected_total 1"));
+    assert!(body.contains("bradian_spiffe_suppressed_total 0"),
+        "strict-mode path shouldn't touch the suppress counter; body=\n{body}");
+}

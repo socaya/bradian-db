@@ -139,6 +139,14 @@ pub struct ServerState {
     /// can `rate()` this to alert on rejection
     /// spikes without parsing audit JSONL.
     pub spiffe_rejected_total: std::sync::atomic::AtomicU64,
+    /// ADR 0425 — sibling counter tracking the
+    /// ADR 0418 fail-soft suppress path. Bumps
+    /// whenever a URI is dropped due to
+    /// trust-domain mismatch but the request
+    /// continues to serve (the 0418 default).
+    /// `bradian_spiffe_suppressed_total` on
+    /// `/metrics`.
+    pub spiffe_suppressed_total: std::sync::atomic::AtomicU64,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -247,6 +255,7 @@ impl ServerState {
             trusted_san_uri_header: RwLock::new(None),
             reject_on_spiffe_mismatch: RwLock::new(false),
             spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
+            spiffe_suppressed_total: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
