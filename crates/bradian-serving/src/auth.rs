@@ -96,6 +96,13 @@ pub async fn require_bootstrap_admin(
                         if let Some(uri) = &d.uri {
                             let expected = format!("spiffe://{trust}/");
                             if !uri.starts_with(&expected) {
+                                // ADR 0422 — strict mode
+                                // rejects the request;
+                                // default (false) drops
+                                // the URI and serves.
+                                if *state.reject_on_spiffe_mismatch.read() {
+                                    return Err(StatusCode::FORBIDDEN);
+                                }
                                 d.uri = None;
                             }
                         }

@@ -852,3 +852,90 @@ async fn nginx_san_uri_honours_spiffe_trust_domain_allowlist() {
     assert_eq!(e["principal_id"], "alice");
     assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
 }
+
+// ---------- ADR 0422: SPIFFE strict-mode rejection ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_mode_rejects_mismatched_uri_with_403() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN,
+        "strict mode must 403 on trust-domain mismatch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_mode_allows_matching_uri() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/ns/db/sa/alice"#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_mode_passes_requests_without_uri() {
+    // A request with no URI in XFCC doesn't hit
+    // the trust-domain check at all; strict mode
+    // only kicks in on mismatched URIs.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert", r#"Hash=aa;Subject="CN=alice""#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_default_mode_suppresses_mismatched_uri_without_403() {
+    // Explicit ADR 0418 witness: default
+    // behaviour is still fail-soft suppress, not
+    // reject. Strict mode is opt-in.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    // No set_reject_on_spiffe_mismatch call.
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK,
+        "default mode must NOT 403; URI is just suppressed");
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}

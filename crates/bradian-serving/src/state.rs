@@ -122,6 +122,15 @@ pub struct ServerState {
     /// preserves the pre-0421 behaviour (no URI
     /// from the SubjectDnCn format).
     pub trusted_san_uri_header: RwLock<Option<SanUriHeaderConfig>>,
+    /// ADR 0422 — strict mode for SPIFFE
+    /// trust-domain mismatches. When `true` AND
+    /// `trusted_spiffe_trust_domain` is set, a
+    /// request carrying a URI that doesn't match
+    /// the allow-list is REJECTED with 403
+    /// Forbidden instead of silently dropping the
+    /// URI. Default `false` preserves ADR 0418
+    /// behaviour (suppress + serve).
+    pub reject_on_spiffe_mismatch: RwLock<bool>,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -228,6 +237,7 @@ impl ServerState {
             trusted_principal_header: RwLock::new(None),
             trusted_spiffe_trust_domain: RwLock::new(None),
             trusted_san_uri_header: RwLock::new(None),
+            reject_on_spiffe_mismatch: RwLock::new(false),
         })
     }
 
@@ -293,6 +303,19 @@ impl ServerState {
         *self.trusted_san_uri_header.write() = Some(SanUriHeaderConfig {
             name: name.into(),
         });
+    }
+
+    /// ADR 0422 — flip SPIFFE trust-domain
+    /// enforcement to strict mode. When `on =
+    /// true`, requests whose forwarded URI fails
+    /// the `trusted_spiffe_trust_domain` prefix
+    /// check are rejected with 403; when `false`
+    /// (the default) the URI is silently dropped
+    /// but the request continues (ADR 0418). The
+    /// flag is a no-op when no trust-domain is
+    /// configured.
+    pub fn set_reject_on_spiffe_mismatch(&self, on: bool) {
+        *self.reject_on_spiffe_mismatch.write() = on;
     }
 
     /// ADR 0394 — install the memory-pressure harness
