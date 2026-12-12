@@ -1430,3 +1430,103 @@ async fn non_admin_role_returns_typed_forbidden_body() {
     assert!(v["message"].as_str().unwrap().contains("administrator"),
         "message explains required role; got {v:?}");
 }
+
+// ---------- ADR 0441: Prometheus counters for bearer 401 / non-admin 403 ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bearer_unauthorized_counter_bumps_on_missing_and_invalid() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    // Missing header → bump.
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    // Invalid token → bump.
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", "Bearer bogus-not-registered-xxxxxxxx")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    // Scrape /metrics and confirm counter is 2.
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_bearer_unauthorized_total 2"),
+        "counter is 2 after missing + invalid; body=\n{body}");
+    assert!(body.contains("bradian_forbidden_non_admin_total 0"),
+        "non-admin counter stays at 0 (no analyst traffic); body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forbidden_non_admin_counter_bumps_on_analyst_token() {
+    use bradian_security::{Principal, Role};
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let analyst_token = "y".repeat(64);
+    state.api_tokens.register(&analyst_token, Principal {
+        id: "analyst".into(),
+        role: Role::Analyst,
+        ou_scope: vec![],
+    });
+    let app = router(state);
+    for _ in 0..3 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {analyst_token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_forbidden_non_admin_total 3"),
+        "counter is 3 after three analyst 403s; body=\n{body}");
+    // Bearer-unauthorized counter unchanged — the
+    // tokens resolved, just to the wrong role.
+    assert!(body.contains("bradian_bearer_unauthorized_total 0"),
+        "unauthorized counter stays at 0; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_success_does_not_bump_any_adr_0441_counter() {
+    // Witness: successful admin requests should
+    // leave both ADR 0441 counters at 0.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT id FROM t.public.items"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_bearer_unauthorized_total 0"));
+    assert!(body.contains("bradian_forbidden_non_admin_total 0"));
+}

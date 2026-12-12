@@ -25,23 +25,39 @@ pub async fn require_bootstrap_admin(
     // without introducing a second code the client
     // would have to switch on.
     let mut principal = match token {
-        None => return Err(crate::error::ApiErrorResponse {
-            status: StatusCode::UNAUTHORIZED,
-            body: crate::error::ApiError::new("unauthorized",
-                "missing Authorization: Bearer <token> header"),
-        }.into_response()),
-        Some(value) => match state.api_tokens.resolve(value) {
-            Some(p) => p,
-            None    => return Err(crate::error::ApiErrorResponse {
+        None => {
+            // ADR 0441 — bump before returning so
+            // dashboards see every missing-bearer
+            // attempt.
+            state.bearer_unauthorized_total
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::error::ApiErrorResponse {
                 status: StatusCode::UNAUTHORIZED,
                 body: crate::error::ApiError::new("unauthorized",
-                    "invalid bearer token"),
-            }.into_response()),
+                    "missing Authorization: Bearer <token> header"),
+            }.into_response());
+        }
+        Some(value) => match state.api_tokens.resolve(value) {
+            Some(p) => p,
+            None    => {
+                state.bearer_unauthorized_total
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(crate::error::ApiErrorResponse {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: crate::error::ApiError::new("unauthorized",
+                        "invalid bearer token"),
+                }.into_response());
+            }
         },
     };
     if !matches!(principal.role, bradian_security::Role::Administrator) {
         // ADR 0440 — non-admin role → typed 403
         // JSON body (matches the SPIFFE 403 shape).
+        // ADR 0441 — separate counter from SPIFFE
+        // rejections so operators can distinguish
+        // the two gates.
+        state.forbidden_non_admin_total
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return Err(crate::error::ApiErrorResponse {
             status: StatusCode::FORBIDDEN,
             body: crate::error::ApiError::new("forbidden",

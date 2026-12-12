@@ -118,6 +118,22 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_spiffe_suppressed_total URIs dropped by the ADR 0418 fail-soft trust-domain gate (request still served)\n\
          # TYPE bradian_spiffe_suppressed_total counter\n\
          bradian_spiffe_suppressed_total {spiffe_suppressed}\n"));
+    // ADR 0441 — bearer/role counters. Mirror of
+    // the SPIFFE counters above so dashboards can
+    // compare the three auth-rejection paths side
+    // by side.
+    let bearer_unauthorized = state.bearer_unauthorized_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_bearer_unauthorized_total ADR 0440 401 responses (missing or invalid bearer)\n\
+         # TYPE bradian_bearer_unauthorized_total counter\n\
+         bradian_bearer_unauthorized_total {bearer_unauthorized}\n"));
+    let forbidden_non_admin = state.forbidden_non_admin_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_forbidden_non_admin_total ADR 0440 403 responses for principals with a non-admin role\n\
+         # TYPE bradian_forbidden_non_admin_total counter\n\
+         bradian_forbidden_non_admin_total {forbidden_non_admin}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],

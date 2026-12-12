@@ -147,6 +147,22 @@ pub struct ServerState {
     /// `bradian_spiffe_suppressed_total` on
     /// `/metrics`.
     pub spiffe_suppressed_total: std::sync::atomic::AtomicU64,
+    /// ADR 0441 — bump whenever the bearer
+    /// middleware returns an ADR 0440 401
+    /// (missing or invalid bearer). Surfaces as
+    /// `bradian_bearer_unauthorized_total`.
+    /// Dashboards can `rate()` this to spot
+    /// credential scans or misconfigured
+    /// clients without parsing audit JSONL.
+    pub bearer_unauthorized_total: std::sync::atomic::AtomicU64,
+    /// ADR 0441 — bump whenever the bearer
+    /// middleware returns an ADR 0440 403 for
+    /// a non-admin principal. Surfaces as
+    /// `bradian_forbidden_non_admin_total`.
+    /// Separate from SPIFFE 403s
+    /// (`bradian_spiffe_rejected_total`) so
+    /// operators can tell the two gates apart.
+    pub forbidden_non_admin_total: std::sync::atomic::AtomicU64,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -256,6 +272,8 @@ impl ServerState {
             reject_on_spiffe_mismatch: RwLock::new(false),
             spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_suppressed_total: std::sync::atomic::AtomicU64::new(0),
+            bearer_unauthorized_total: std::sync::atomic::AtomicU64::new(0),
+            forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
