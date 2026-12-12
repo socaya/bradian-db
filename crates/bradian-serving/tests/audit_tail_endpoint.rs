@@ -1248,3 +1248,74 @@ async fn audit_tail_ou_exact_match_preserves_literal_comma() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![1]);
 }
+
+// ---------- ADR 0431: uri_prefix_in union filter ----------
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_in_matches_multiple_trust_zones() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://zone-a/ns/x/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://zone-b/ns/x/sa/bob")),
+        sample_entry_with_uri(3, "execute_rows", "carol", Some("spiffe://zone-c/ns/x/sa/carol")),
+        sample_entry_with_uri(4, "execute_rows", "dave",  None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix_in=spiffe%3A%2F%2Fzone-a%2F,spiffe%3A%2F%2Fzone-b%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_in_excludes_entries_without_uri() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", None),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://zone-a/ns/x/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix_in=spiffe%3A%2F%2Fzone-a%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2]);
+}
+
+#[tokio::test]
+async fn audit_tail_uri_prefix_in_trims_whitespace() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://zone-a/ns/x/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   Some("spiffe://zone-b/ns/x/sa/bob")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix_in=%20spiffe%3A%2F%2Fzone-a%2F%20%2C%2C%20spiffe%3A%2F%2Fzone-b%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2]);
+}

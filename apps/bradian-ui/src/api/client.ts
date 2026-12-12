@@ -136,6 +136,10 @@ export const api = {
       /// exact-match `ou` for OUs that legitimately
       /// contain commas.
       ou_in?: string;
+      /// ADR 0431 — comma-separated URI prefix
+      /// union for federation dashboards that
+      /// accept multiple trust zones.
+      uri_prefix_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -150,6 +154,7 @@ export const api = {
     if (filters.ou) params.set('ou', filters.ou);
     if (filters.uri_prefix) params.set('uri_prefix', filters.uri_prefix);
     if (filters.ou_in) params.set('ou_in', filters.ou_in);
+    if (filters.uri_prefix_in) params.set('uri_prefix_in', filters.uri_prefix_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

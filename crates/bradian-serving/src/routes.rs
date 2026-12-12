@@ -200,6 +200,15 @@ pub struct AuditTailParams {
     /// value is trimmed. Empty values are
     /// dropped.
     pub ou_in: Option<String>,
+    /// ADR 0431 — comma-separated URI prefix
+    /// union. `uri_prefix_in=spiffe://a/,spiffe://b/`
+    /// matches entries whose `principal_uri`
+    /// starts with ANY of the listed prefixes.
+    /// Useful for federation dashboards that
+    /// need to accept several trust zones at
+    /// once. Preserves ADR 0429's single-value
+    /// `uri_prefix`.
+    pub uri_prefix_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -329,6 +338,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_prefix_in: params.uri_prefix_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -373,6 +387,8 @@ struct AuditTailFilters {
     uri_prefix:    Option<String>,
     /// ADR 0430 — pre-parsed OU union set.
     ou_in:         Option<Vec<String>>,
+    /// ADR 0431 — pre-parsed URI prefix union.
+    uri_prefix_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -449,6 +465,12 @@ impl AuditTailFilters {
         if let Some(set) = &self.ou_in {
             match entry.principal_ou.as_deref() {
                 Some(o) if set.iter().any(|v| v == o) => {}
+                _ => return false,
+            }
+        }
+        if let Some(prefixes) = &self.uri_prefix_in {
+            match entry.principal_uri.as_deref() {
+                Some(u) if prefixes.iter().any(|p| u.starts_with(p.as_str())) => {}
                 _ => return false,
             }
         }
