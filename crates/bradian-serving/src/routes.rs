@@ -233,6 +233,17 @@ pub struct AuditTailParams {
     /// operators work past that without
     /// normalising every value.
     pub ou_case_insensitive: Option<bool>,
+    /// ADR 0434 — when `true`, exclude entries
+    /// whose `principal_ou` is absent. Lets
+    /// operators compose "entries that HAVE an
+    /// OU and it isn't admins" via
+    /// `require_ou=true & ou_not_in=admins`.
+    pub require_ou: Option<bool>,
+    /// ADR 0434 — when `true`, exclude entries
+    /// whose `principal_uri` is absent. Lets
+    /// operators drop bearer-only entries from
+    /// a SPIFFE-shaped dashboard.
+    pub require_uri: Option<bool>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -378,6 +389,8 @@ async fn audit_tail(
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
         ou_case_insensitive: params.ou_case_insensitive.unwrap_or(false),
+        require_ou:          params.require_ou.unwrap_or(false),
+        require_uri:         params.require_uri.unwrap_or(false),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -430,6 +443,9 @@ struct AuditTailFilters {
     /// ADR 0433 — case-insensitive flag for all
     /// OU-related predicates. Defaults to false.
     ou_case_insensitive: bool,
+    /// ADR 0434 — existence predicates.
+    require_ou:  bool,
+    require_uri: bool,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -533,6 +549,12 @@ impl AuditTailFilters {
                     return false;
                 }
             }
+        }
+        if self.require_ou && entry.principal_ou.is_none() {
+            return false;
+        }
+        if self.require_uri && entry.principal_uri.is_none() {
+            return false;
         }
         true
     }

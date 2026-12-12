@@ -151,6 +151,12 @@ export const api = {
       /// `ou_not_in`) use ASCII case-insensitive
       /// comparison. Default byte-exact.
       ou_case_insensitive?: boolean;
+      /// ADR 0434 — when true, exclude entries
+      /// whose `principal_ou` is absent.
+      require_ou?: boolean;
+      /// ADR 0434 — when true, exclude entries
+      /// whose `principal_uri` is absent.
+      require_uri?: boolean;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -169,6 +175,8 @@ export const api = {
     if (filters.ou_not_in) params.set('ou_not_in', filters.ou_not_in);
     if (filters.uri_prefix_not_in) params.set('uri_prefix_not_in', filters.uri_prefix_not_in);
     if (filters.ou_case_insensitive) params.set('ou_case_insensitive', 'true');
+    if (filters.require_ou) params.set('require_ou', 'true');
+    if (filters.require_uri) params.set('require_uri', 'true');
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

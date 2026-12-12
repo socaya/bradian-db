@@ -1477,3 +1477,100 @@ async fn audit_tail_ou_case_insensitive_applies_to_ou_in_and_not_in() {
     assert_eq!(ts, vec![1],
         "case-insensitive flag applies to BOTH ou_in and ou_not_in; got {ts:?}");
 }
+
+// ---------- ADR 0434: require_ou / require_uri existence filters ----------
+
+#[tokio::test]
+async fn audit_tail_require_ou_excludes_absent_ou_entries() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   None),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("ops")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&require_ou=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3]);
+}
+
+#[tokio::test]
+async fn audit_tail_require_uri_excludes_bearer_only_entries() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_uri(1, "execute_rows", "alice", Some("spiffe://cluster.local/ns/x/sa/alice")),
+        sample_entry_with_uri(2, "execute_rows", "bob",   None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&require_uri=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}
+
+#[tokio::test]
+async fn audit_tail_require_ou_composes_with_negation() {
+    // ADR 0434's motivating case: "entries that
+    // HAVE an OU and it isn't admins".
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("admins")),
+        sample_entry_with_ou(3, "execute_rows", "carol", None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&require_ou=true&ou_not_in=admins")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "require_ou drops carol (None); ou_not_in=admins drops bob; alice remains");
+}
+
+#[tokio::test]
+async fn audit_tail_require_false_preserves_default_behaviour() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // Explicit false matches omission.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&require_ou=false")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2]);
+}
