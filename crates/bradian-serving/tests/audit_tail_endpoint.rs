@@ -1155,3 +1155,96 @@ async fn audit_tail_uri_prefix_filter_combines_with_ou_filter() {
     assert_eq!(ts, vec![1],
         "uri_prefix=cluster.local AND ou=analysts narrows to one entry; got {ts:?}");
 }
+
+// ---------- ADR 0430: ou_in union filter ----------
+
+#[tokio::test]
+async fn audit_tail_ou_in_union_filter_matches_multiple_values() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("ops")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("sre")),
+        sample_entry_with_ou(4, "execute_rows", "dave",  None),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=analysts,ops")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn audit_tail_ou_in_trims_whitespace_and_drops_empty_values() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("ops")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=%20%20analysts%20%2C%2C%20ops%20")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn audit_tail_ou_in_excludes_entries_without_ou() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", None),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("analysts")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=analysts,ops")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2]);
+}
+
+#[tokio::test]
+async fn audit_tail_ou_exact_match_preserves_literal_comma() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("Ops, SRE")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("analysts")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou=Ops%2C%20SRE")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}

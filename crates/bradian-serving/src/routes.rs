@@ -189,6 +189,17 @@ pub struct AuditTailParams {
     /// further). Entries without a URI are
     /// excluded.
     pub uri_prefix: Option<String>,
+    /// ADR 0430 — comma-separated OU union.
+    /// `ou_in=analysts,ops` matches entries
+    /// whose `principal_ou` is any of the
+    /// listed values. Preserves ADR 0420's
+    /// exact-match `ou` surface (OUs that can
+    /// legitimately contain escaped commas
+    /// via RFC 4514 are still filterable
+    /// through `ou=`). Whitespace around each
+    /// value is trimmed. Empty values are
+    /// dropped.
+    pub ou_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -313,6 +324,11 @@ async fn audit_tail(
         after_cursor,
         ou:         params.ou,
         uri_prefix: params.uri_prefix,
+        ou_in:      params.ou_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -355,6 +371,8 @@ struct AuditTailFilters {
     ou:            Option<String>,
     /// ADR 0429 — URI prefix filter.
     uri_prefix:    Option<String>,
+    /// ADR 0430 — pre-parsed OU union set.
+    ou_in:         Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -425,6 +443,12 @@ impl AuditTailFilters {
         if let Some(prefix) = &self.uri_prefix {
             match entry.principal_uri.as_deref() {
                 Some(u) if u.starts_with(prefix.as_str()) => {}
+                _ => return false,
+            }
+        }
+        if let Some(set) = &self.ou_in {
+            match entry.principal_ou.as_deref() {
+                Some(o) if set.iter().any(|v| v == o) => {}
                 _ => return false,
             }
         }

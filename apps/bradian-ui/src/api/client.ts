@@ -131,6 +131,11 @@ export const api = {
       /// "spiffe://cluster.local/" to scope
       /// dashboards to a trust zone.
       uri_prefix?: string;
+      /// ADR 0430 — comma-separated OU union
+      /// ("analysts,ops"). Preserves ADR 0420's
+      /// exact-match `ou` for OUs that legitimately
+      /// contain commas.
+      ou_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -144,6 +149,7 @@ export const api = {
     if (filters.after) params.set('after', filters.after);
     if (filters.ou) params.set('ou', filters.ou);
     if (filters.uri_prefix) params.set('uri_prefix', filters.uri_prefix);
+    if (filters.ou_in) params.set('ou_in', filters.ou_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
