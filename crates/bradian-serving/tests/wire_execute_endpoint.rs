@@ -1181,3 +1181,37 @@ async fn bearer_401_and_role_403_stay_bare() {
     assert!(bytes.is_empty(),
         "bearer 401 keeps its bare body per ADR 0426 §Scope; got {bytes:?}");
 }
+
+// ---------- ADR 0427: URI length-cap ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_403_body_truncates_an_absurdly_long_rejected_uri() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let long_uri = format!("spiffe://evil.example/{}", "x".repeat(500));
+    let hdr = format!(r#"Hash=aa;Subject="CN=alice";URI={long_uri}"#);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert", &hdr)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let msg = body["message"].as_str().unwrap_or("");
+    // Full URI is ~520 chars; message should be
+    // well under that + fixed template.
+    assert!(msg.len() < 400,
+        "message should be bounded; got {} bytes: {msg}", msg.len());
+    assert!(msg.contains("…"),
+        "message should carry an ellipsis marking the truncation");
+}

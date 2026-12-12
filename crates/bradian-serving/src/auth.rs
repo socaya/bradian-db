@@ -142,16 +142,20 @@ pub async fn require_bootstrap_admin(
                                     }
                                     // ADR 0426 — typed JSON
                                     // body alongside the
-                                    // 403 so dashboards can
-                                    // key on the code
-                                    // without parsing audit.
+                                    // 403.
+                                    // ADR 0427 — the URI is
+                                    // caller-controlled;
+                                    // length-cap so a
+                                    // 1 MiB header can't
+                                    // balloon the error
+                                    // body.
+                                    let safe_uri = truncate_uri_for_error(uri);
                                     return Err(crate::error::ApiErrorResponse {
                                         status: StatusCode::FORBIDDEN,
                                         body: crate::error::ApiError::new(
                                             "spiffe_trust_mismatch",
                                             format!(
-                                                "forwarded URI {} did not match expected prefix spiffe://{}/",
-                                                uri, trust)),
+                                                "forwarded URI {safe_uri} did not match expected prefix spiffe://{trust}/")),
                                     }.into_response());
                                 }
                                 // ADR 0425 — fail-soft
@@ -431,6 +435,28 @@ fn unescape_dn_value(s: &str) -> String {
 /// ignoring occurrences inside `"..."` quoted
 /// substrings. Backslash-escape inside a quoted
 /// string is honoured so `"a\"b"` is one chunk.
+/// ADR 0427 — clamp a caller-supplied URI
+/// before embedding it in an error message.
+/// Headers can be up to ~8 KiB in practice;
+/// bouncing the whole value back in a response
+/// gives an attacker unlimited log-channel
+/// amplification. 200 chars is long enough for
+/// a real SPIFFE workload ID and a hash prefix
+/// but caps worst-case error-body size.
+fn truncate_uri_for_error(uri: &str) -> String {
+    const LIMIT: usize = 200;
+    if uri.len() <= LIMIT {
+        return uri.to_string();
+    }
+    // Char-boundary-safe truncate: walk forward
+    // until we're at a boundary before LIMIT.
+    let mut cut = LIMIT;
+    while !uri.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &uri[..cut])
+}
+
 fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
@@ -559,6 +585,35 @@ mod tests {
         let got = parse_xfcc_subject_cn(
             r#"Hash=aa;Subject="CN=alice,OU=analysts";URI=spiffe://x/alice"#);
         assert_eq!(got.as_deref(), Some("alice"));
+    }
+
+    // ---------- ADR 0427: URI length-cap in error message ----------
+
+    #[test]
+    fn truncate_uri_passes_short_values_verbatim() {
+        let got = truncate_uri_for_error("spiffe://cluster.local/ns/x/sa/y");
+        assert_eq!(got, "spiffe://cluster.local/ns/x/sa/y");
+    }
+
+    #[test]
+    fn truncate_uri_caps_at_200_chars_with_ellipsis() {
+        let uri = format!("spiffe://cluster.local/{}", "a".repeat(500));
+        let got = truncate_uri_for_error(&uri);
+        // Visual char length = 200 (truncated) + 1 ellipsis.
+        assert!(got.len() <= 200 + "…".len(),
+            "got length {} > 200+ellipsis; result={got:?}", got.len());
+        assert!(got.ends_with("…"));
+    }
+
+    #[test]
+    fn truncate_uri_respects_utf8_char_boundaries() {
+        // Fill with 4-byte emoji then truncate.
+        let uri = "spiffe://x/".to_string() + &"🦀".repeat(100);
+        let got = truncate_uri_for_error(&uri);
+        // Should still be valid UTF-8 (no panic
+        // on slice) and end with ellipsis.
+        assert!(got.ends_with("…"),
+            "truncate must terminate cleanly; got {got:?}");
     }
 
     // ---------- ADR 0417: plain-DN OU extraction ----------
