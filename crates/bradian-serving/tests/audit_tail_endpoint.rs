@@ -1400,3 +1400,80 @@ async fn audit_tail_positive_and_negation_compose_as_and() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![1]);
 }
+
+// ---------- ADR 0433: case-insensitive OU match ----------
+
+#[tokio::test]
+async fn audit_tail_ou_case_insensitive_matches_both_cases() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("Analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("analysts")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("Ops")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou=analysts&ou_case_insensitive=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2],
+        "case-insensitive 'analysts' matches 'Analysts' + 'analysts'");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_case_sensitive_default_does_not_cross_cases() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("Analysts")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("analysts")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "default byte-exact match preserves ADR 0420 behaviour");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_case_insensitive_applies_to_ou_in_and_not_in() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou(1, "execute_rows", "alice", Some("ANALYSTS")),
+        sample_entry_with_ou(2, "execute_rows", "bob",   Some("ops")),
+        sample_entry_with_ou(3, "execute_rows", "carol", Some("sre")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // ou_in=analysts,Ops (mixed case) + case-insensitive
+    // → alice (ANALYSTS) + bob (ops) both match; sre
+    // doesn't. Then ou_not_in=OPS subtracts bob.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=analysts,Ops&ou_not_in=OPS&ou_case_insensitive=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "case-insensitive flag applies to BOTH ou_in and ou_not_in; got {ts:?}");
+}

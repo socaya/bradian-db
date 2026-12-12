@@ -146,6 +146,11 @@ export const api = {
       /// ADR 0432 — comma-separated URI prefix
       /// negation (exclude listed zones).
       uri_prefix_not_in?: string;
+      /// ADR 0433 — when true, all OU
+      /// predicates (`ou`, `ou_in`,
+      /// `ou_not_in`) use ASCII case-insensitive
+      /// comparison. Default byte-exact.
+      ou_case_insensitive?: boolean;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -163,6 +168,7 @@ export const api = {
     if (filters.uri_prefix_in) params.set('uri_prefix_in', filters.uri_prefix_in);
     if (filters.ou_not_in) params.set('ou_not_in', filters.ou_not_in);
     if (filters.uri_prefix_not_in) params.set('uri_prefix_not_in', filters.uri_prefix_not_in);
+    if (filters.ou_case_insensitive) params.set('ou_case_insensitive', 'true');
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

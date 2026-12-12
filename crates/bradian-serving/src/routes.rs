@@ -224,6 +224,15 @@ pub struct AuditTailParams {
     /// starts with any of the listed prefixes.
     /// Entries without a URI are NOT excluded.
     pub uri_prefix_not_in: Option<String>,
+    /// ADR 0433 — when `true`, every OU-related
+    /// predicate (`ou`, `ou_in`, `ou_not_in`)
+    /// uses case-insensitive ASCII comparison.
+    /// Defaults to `false` (ADR 0420 / 0430 /
+    /// 0432 byte-exact match). LDAP-sourced OUs
+    /// vary in case between tools; this lets
+    /// operators work past that without
+    /// normalising every value.
+    pub ou_case_insensitive: Option<bool>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -368,6 +377,7 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        ou_case_insensitive: params.ou_case_insensitive.unwrap_or(false),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -417,6 +427,9 @@ struct AuditTailFilters {
     /// ADR 0432 — negation sets.
     ou_not_in:         Option<Vec<String>>,
     uri_prefix_not_in: Option<Vec<String>>,
+    /// ADR 0433 — case-insensitive flag for all
+    /// OU-related predicates. Defaults to false.
+    ou_case_insensitive: bool,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -479,9 +492,16 @@ impl AuditTailFilters {
                 || (entry.timestamp_ms == c.ts_ms && offset > c.offset))
             { return false; }
         }
+        // ADR 0433 — close over the case flag so
+        // each OU comparison uses the operator-
+        // chosen semantics.
+        let ou_eq = |a: &str, b: &str| -> bool {
+            if self.ou_case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b }
+        };
         if let Some(ou) = &self.ou {
-            if entry.principal_ou.as_deref() != Some(ou.as_str()) {
-                return false;
+            match entry.principal_ou.as_deref() {
+                Some(o) if ou_eq(o, ou.as_str()) => {}
+                _ => return false,
             }
         }
         if let Some(prefix) = &self.uri_prefix {
@@ -492,7 +512,7 @@ impl AuditTailFilters {
         }
         if let Some(set) = &self.ou_in {
             match entry.principal_ou.as_deref() {
-                Some(o) if set.iter().any(|v| v == o) => {}
+                Some(o) if set.iter().any(|v| ou_eq(v.as_str(), o)) => {}
                 _ => return false,
             }
         }
@@ -504,7 +524,7 @@ impl AuditTailFilters {
         }
         if let Some(set) = &self.ou_not_in {
             if let Some(o) = entry.principal_ou.as_deref() {
-                if set.iter().any(|v| v == o) { return false; }
+                if set.iter().any(|v| ou_eq(v.as_str(), o)) { return false; }
             }
         }
         if let Some(prefixes) = &self.uri_prefix_not_in {
