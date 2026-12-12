@@ -679,3 +679,37 @@ async fn no_xfcc_header_configured_leaves_fields_absent() {
     assert_eq!(e["principal_id"], "bootstrap-admin");
     assert!(e.get("principal_ou").is_none() || e["principal_ou"].is_null());
 }
+
+// ---------- ADR 0417: subject-DN OU in audit ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_dn_ou_lands_in_audit_entry() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("ssl-client-s-dn", "CN=alice,OU=analysts,O=acme,C=US")],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "analysts");
+    // No URI in the plain-DN format.
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_dn_without_ou_omits_ou_in_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("ssl-client-s-dn", "CN=alice,O=acme,C=US")],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert!(e.get("principal_ou").is_none() || e["principal_ou"].is_null());
+}

@@ -49,7 +49,19 @@ pub async fn require_bootstrap_admin(
                             None    => (None, None),
                         }
                     }
-                    TrustedHeaderFormat::SubjectDnCn => (parse_subject_dn_cn(raw), None),
+                    TrustedHeaderFormat::SubjectDnCn => {
+                        // ADR 0417 — pull OU alongside
+                        // CN. Reuse the `XfccDetails`
+                        // storage so handlers extract
+                        // from one extension type
+                        // regardless of which format
+                        // the operator attached.
+                        match parse_subject_dn_full(raw) {
+                            Some(d) => (Some(d.cn.clone()),
+                                Some(XfccDetails { cn: d.cn, ou: d.ou, uri: None })),
+                            None => (None, None),
+                        }
+                    }
                 };
                 if let Some(cn) = cn {
                     principal.id = cn;
@@ -197,16 +209,44 @@ pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
 /// is tolerated. Returns `None` when the DN has
 /// no CN attribute or the value is empty after
 /// trimming.
+#[allow(dead_code)] // ADR 0417 — the middleware uses parse_subject_dn_full now; keep this thin accessor as the backward-compat surface for callers that only want the CN.
 pub(crate) fn parse_subject_dn_cn(raw: &str) -> Option<String> {
+    parse_subject_dn_full(raw).map(|d| d.cn)
+}
+
+/// ADR 0417 — richer plain-DN parse. Pulls CN
+/// and the optional OU out in a single pass so
+/// callers can thread role attribution into
+/// audit alongside the CN. Mirrors ADR 0415's
+/// `parse_xfcc_full` for the nginx-style
+/// `ssl-client-s-dn` input shape.
+///
+/// nginx doesn't typically forward a
+/// SubjectAltName URI in the same header, so no
+/// `uri` field — a dedicated ADR can add
+/// multi-header support if operators report
+/// needing SPIFFE on the nginx path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubjectDnDetails {
+    pub(crate) cn: String,
+    pub(crate) ou: Option<String>,
+}
+
+pub(crate) fn parse_subject_dn_full(raw: &str) -> Option<SubjectDnDetails> {
+    let mut cn: Option<String> = None;
+    let mut ou: Option<String> = None;
     for dn_pair in split_dn_components(raw) {
-        let (k, v) = dn_pair.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("cn") {
-            let cn = unescape_dn_value(v.trim());
-            if cn.is_empty() { return None; }
-            return Some(cn);
+        let Some((k, v)) = dn_pair.split_once('=') else { continue };
+        let k = k.trim();
+        let v = unescape_dn_value(v.trim());
+        if v.is_empty() { continue; }
+        if k.eq_ignore_ascii_case("cn") && cn.is_none() {
+            cn = Some(v);
+        } else if k.eq_ignore_ascii_case("ou") && ou.is_none() {
+            ou = Some(v);
         }
     }
-    None
+    cn.map(|cn| SubjectDnDetails { cn, ou })
 }
 
 /// ADR 0413 — split a DN string on top-level
@@ -421,6 +461,42 @@ mod tests {
         let got = parse_xfcc_subject_cn(
             r#"Hash=aa;Subject="CN=alice,OU=analysts";URI=spiffe://x/alice"#);
         assert_eq!(got.as_deref(), Some("alice"));
+    }
+
+    // ---------- ADR 0417: plain-DN OU extraction ----------
+
+    #[test]
+    fn parse_subject_dn_full_extracts_cn_and_ou() {
+        let got = parse_subject_dn_full("CN=alice,OU=analysts,O=acme,C=US").unwrap();
+        assert_eq!(got.cn, "alice");
+        assert_eq!(got.ou.as_deref(), Some("analysts"));
+    }
+
+    #[test]
+    fn parse_subject_dn_full_without_ou_returns_none_for_ou() {
+        let got = parse_subject_dn_full("CN=alice,O=acme,C=US").unwrap();
+        assert_eq!(got.cn, "alice");
+        assert_eq!(got.ou, None);
+    }
+
+    #[test]
+    fn parse_subject_dn_full_handles_escaped_comma_in_ou() {
+        let got = parse_subject_dn_full(r#"CN=alice,OU=Ops\, SRE,O=acme"#).unwrap();
+        assert_eq!(got.ou.as_deref(), Some("Ops, SRE"));
+    }
+
+    #[test]
+    fn parse_subject_dn_full_without_cn_returns_none() {
+        assert_eq!(parse_subject_dn_full("O=acme,OU=ops"), None);
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_still_returns_just_the_cn() {
+        // Backward-compat witness: the thin ADR
+        // 0412 accessor keeps its signature even
+        // after the richer parser ships.
+        assert_eq!(parse_subject_dn_cn("CN=alice,OU=analysts,O=acme").as_deref(),
+            Some("alice"));
     }
 
     // ---------- ADR 0413: RFC 4514 escaped DN parsing ----------
