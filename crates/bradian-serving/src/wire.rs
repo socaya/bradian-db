@@ -466,13 +466,17 @@ pub(crate) struct PrincipalRegistry {
     /// drops the entry with the smallest token.
     next_token: u64,
     cap: usize,
-    /// ADR 0382 — monotone counter of principals evicted
-    /// by the LRU policy (name preserved for Prometheus
-    /// compatibility with ADR 0380's `bradian_principal_evictions_total`).
-    /// Surfaces as `WireServer::principal_evictions()`
-    /// so operators know the cap has kicked in and can
-    /// decide whether to raise it.
-    evictions: u64,
+    /// ADR 0382 + 0411 — monotone counters of
+    /// principals evicted, split by cause. The
+    /// aggregate `evictions()` returns the sum for
+    /// backward compatibility with
+    /// `bradian_principal_evictions_total`;
+    /// per-cause counters surface as
+    /// `bradian_principal_evictions_lru_total`
+    /// and `bradian_principal_evictions_ttl_total`
+    /// (ADR 0411).
+    evictions_lru: u64,
+    evictions_ttl: u64,
 }
 
 /// ADR 0409 — age-distribution snapshot of the
@@ -528,11 +532,16 @@ impl PrincipalRegistry {
             entries: std::collections::HashMap::new(),
             next_token: 0,
             cap: cap.max(1),
-            evictions: 0,
+            evictions_lru: 0,
+            evictions_ttl: 0,
         }
     }
     pub(crate) fn cap(&self) -> usize { self.cap }
-    pub(crate) fn evictions(&self) -> u64 { self.evictions }
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evictions_lru.saturating_add(self.evictions_ttl)
+    }
+    pub(crate) fn evictions_lru(&self) -> u64 { self.evictions_lru }
+    pub(crate) fn evictions_ttl(&self) -> u64 { self.evictions_ttl }
     pub(crate) fn get_or_insert(&mut self, who: &str)
         -> (Arc<ServerCounters>, Option<EvictedPrincipal>)
     {
@@ -554,7 +563,7 @@ impl PrincipalRegistry {
                 .map(|(k, _)| k.clone())
             {
                 let e = self.entries.remove(&min_key).unwrap();
-                self.evictions = self.evictions.saturating_add(1);
+                self.evictions_lru = self.evictions_lru.saturating_add(1);
                 Some(EvictedPrincipal {
                     name:           min_key,
                     cause:          "lru",
@@ -616,7 +625,7 @@ impl PrincipalRegistry {
         let mut out = Vec::with_capacity(to_remove.len());
         for k in to_remove {
             let e = self.entries.remove(&k).unwrap();
-            self.evictions = self.evictions.saturating_add(1);
+            self.evictions_ttl = self.evictions_ttl.saturating_add(1);
             out.push(EvictedPrincipal {
                 name:           k,
                 cause:          "ttl",
@@ -949,6 +958,22 @@ impl WireServer {
         self.per_principal.lock().evictions()
     }
 
+    /// ADR 0411 — count of principals evicted by
+    /// the LRU cap-overflow path (ADR 0406).
+    /// Partial counterpart to
+    /// `principal_evictions()`, which is the SUM
+    /// of this + `principal_evictions_ttl()`.
+    pub fn principal_evictions_lru(&self) -> u64 {
+        self.per_principal.lock().evictions_lru()
+    }
+
+    /// ADR 0411 — count of principals evicted by
+    /// the TTL `prune_stale_principals` path
+    /// (ADR 0407).
+    pub fn principal_evictions_ttl(&self) -> u64 {
+        self.per_principal.lock().evictions_ttl()
+    }
+
     /// ADR 0407 — drop every tracked principal
     /// whose most recent `get_or_insert` landed more
     /// than `max_age_ms` wall-clock milliseconds
@@ -1182,18 +1207,29 @@ impl WireServer {
              # TYPE bradian_sessions_in_execute gauge\n\
              bradian_sessions_in_execute {}",
             in_execute);
-        // ADR 0382 — cumulative evictions from the ADR
-        // 0380 bounded principal registry. Non-zero
-        // means the cap kicked in.
-        let (evictions, cap) = {
+        // ADR 0382 + 0411 — cumulative evictions from
+        // the per-principal registry, split by cause.
+        // The aggregate counter is preserved for
+        // backward-compat with ADR 0380 dashboards.
+        let (evictions, evictions_lru, evictions_ttl, cap) = {
             let g = self.per_principal.lock();
-            (g.evictions(), g.cap())
+            (g.evictions(), g.evictions_lru(), g.evictions_ttl(), g.cap())
         };
         let _ = writeln!(out,
-            "# HELP bradian_principal_evictions_total principals evicted by the ADR 0406 LRU cap\n\
+            "# HELP bradian_principal_evictions_total principals evicted (sum of LRU + TTL)\n\
              # TYPE bradian_principal_evictions_total counter\n\
              bradian_principal_evictions_total {}",
             evictions);
+        let _ = writeln!(out,
+            "# HELP bradian_principal_evictions_lru_total principals evicted by the ADR 0406 LRU cap-overflow\n\
+             # TYPE bradian_principal_evictions_lru_total counter\n\
+             bradian_principal_evictions_lru_total {}",
+            evictions_lru);
+        let _ = writeln!(out,
+            "# HELP bradian_principal_evictions_ttl_total principals evicted by the ADR 0407 TTL sweep\n\
+             # TYPE bradian_principal_evictions_ttl_total counter\n\
+             bradian_principal_evictions_ttl_total {}",
+            evictions_ttl);
         let _ = writeln!(out,
             "# HELP bradian_principal_cap configured maximum number of tracked principals\n\
              # TYPE bradian_principal_cap gauge\n\
@@ -5848,6 +5884,52 @@ mod tests {
             "scrape should include the max gauge; got {scrape}");
         assert!(scrape.contains("bradian_principal_age_ms_p50"));
         assert!(scrape.contains("bradian_principal_age_ms_p95"));
+    }
+
+    // ---------- ADR 0411: split LRU/TTL eviction counters ----------
+
+    #[test]
+    fn lru_evictions_only_bump_the_lru_counter() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine).with_max_tracked_principals(1);
+        // Alice evicts on bob's insert, bob evicts on
+        // carol's insert — two LRU evictions, zero
+        // TTL evictions.
+        let _ = server.principal_counters("alice");
+        let _ = server.principal_counters("bob");
+        let _ = server.principal_counters("carol");
+        assert_eq!(server.principal_evictions_lru(), 2);
+        assert_eq!(server.principal_evictions_ttl(), 0);
+        assert_eq!(server.principal_evictions(), 2,
+            "aggregate must be the sum");
+    }
+
+    #[test]
+    fn ttl_evictions_only_bump_the_ttl_counter() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let _ = server.principal_counters("alice");
+        {
+            let mut g = server.per_principal.lock();
+            g.entries.get_mut("alice").unwrap().last_access_ms -= 10_000;
+        }
+        let dropped = server.prune_stale_principals(5_000);
+        assert_eq!(dropped, 1);
+        assert_eq!(server.principal_evictions_lru(), 0);
+        assert_eq!(server.principal_evictions_ttl(), 1);
+    }
+
+    #[test]
+    fn split_eviction_counters_surface_in_prometheus_scrape() {
+        let (_dir, engine) = fresh_engine();
+        let server = WireServer::new(engine);
+        let scrape = server.stats_prometheus();
+        assert!(scrape.contains("bradian_principal_evictions_lru_total"));
+        assert!(scrape.contains("bradian_principal_evictions_ttl_total"));
+        // Backward-compat aggregate still present.
+        assert!(scrape.contains("bradian_principal_evictions_total "),
+            "aggregate must still be exposed (with trailing space to avoid \
+             prefix-matching the split counters): {scrape}");
     }
 
     #[test]

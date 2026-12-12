@@ -120,6 +120,11 @@ pub enum TrustedHeaderFormat {
     /// chain-of-proxies convention), find
     /// `Subject="..."`, extract `CN=<value>`.
     XfccSubjectCn,
+    /// ADR 0412 — parse the header as an nginx
+    /// `ssl-client-s-dn` value: a plain DN like
+    /// `CN=alice,O=acme,C=US` (no Hash/Subject
+    /// wrappers). Extracts `CN=<value>` directly.
+    SubjectDnCn,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -205,6 +210,19 @@ impl ServerState {
         *self.trusted_principal_header.write() = Some(TrustedHeaderConfig {
             name:   name.into(),
             format: TrustedHeaderFormat::XfccSubjectCn,
+        });
+    }
+
+    /// ADR 0412 — install an nginx-style
+    /// `ssl-client-s-dn` header. The middleware
+    /// parses the header value as a plain DN
+    /// (`CN=alice,O=acme,C=US`) and extracts the
+    /// CN. Operators typically pass the literal
+    /// header name `ssl-client-s-dn`.
+    pub fn attach_subject_dn_header(&self, name: impl Into<String>) {
+        *self.trusted_principal_header.write() = Some(TrustedHeaderConfig {
+            name:   name.into(),
+            format: TrustedHeaderFormat::SubjectDnCn,
         });
     }
 

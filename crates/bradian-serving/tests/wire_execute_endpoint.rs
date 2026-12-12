@@ -592,3 +592,34 @@ async fn xfcc_still_requires_admin_bearer() {
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+// ---------- ADR 0412: nginx ssl-client-s-dn ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_dn_header_extracts_cn_and_audits_as_cn() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    let (status, _body) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("ssl-client-s-dn", "CN=alice,O=acme,C=US")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_dn_header_without_cn_falls_back_to_bearer() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("ssl-client-s-dn", "O=acme,C=US")],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+}

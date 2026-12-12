@@ -38,6 +38,7 @@ pub async fn require_bootstrap_admin(
                         if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
                     }
                     TrustedHeaderFormat::XfccSubjectCn => parse_xfcc_subject_cn(raw),
+                    TrustedHeaderFormat::SubjectDnCn   => parse_subject_dn_cn(raw),
                 };
                 if let Some(cn) = cn {
                     principal.id = cn;
@@ -111,6 +112,26 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
     None
 }
 
+/// ADR 0412 — parse a plain DN like
+/// `CN=alice,O=acme,C=US` and return the CN
+/// value. Matches nginx's `ssl-client-s-dn`
+/// variable default shape. Case-insensitive on the
+/// attribute name; whitespace around components
+/// is tolerated. Returns `None` when the DN has
+/// no CN attribute or the value is empty after
+/// trimming.
+pub(crate) fn parse_subject_dn_cn(raw: &str) -> Option<String> {
+    for dn_pair in split_top_level(raw, ',') {
+        let (k, v) = dn_pair.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("cn") {
+            let cn = v.trim();
+            if cn.is_empty() { return None; }
+            return Some(cn.to_string());
+        }
+    }
+    None
+}
+
 /// Split `s` on `sep` at the top level, i.e.
 /// ignoring occurrences inside `"..."` quoted
 /// substrings. Backslash-escape inside a quoted
@@ -178,6 +199,30 @@ mod tests {
         let got = parse_xfcc_subject_cn(
             r#"Subject="CN=alice,OU=engineering""#);
         assert_eq!(got.as_deref(), Some("alice"));
+    }
+
+    // ---------- ADR 0412: nginx ssl-client-s-dn ----------
+
+    #[test]
+    fn parse_subject_dn_cn_extracts_cn_from_plain_dn() {
+        assert_eq!(parse_subject_dn_cn("CN=alice,O=acme,C=US").as_deref(),
+            Some("alice"));
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_tolerates_whitespace_and_case() {
+        assert_eq!(parse_subject_dn_cn("cn = alice , O=acme").as_deref(),
+            Some("alice"));
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_none_when_no_cn_in_dn() {
+        assert_eq!(parse_subject_dn_cn("O=acme,C=US"), None);
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_none_on_empty_header() {
+        assert_eq!(parse_subject_dn_cn(""), None);
     }
 
     #[test]
