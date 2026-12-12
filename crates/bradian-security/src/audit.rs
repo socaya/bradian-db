@@ -158,6 +158,20 @@ pub struct AuditEntry {
     /// the Subject had no OU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_ou: Option<String>,
+    /// ADR 0442 — ALL OU components of the
+    /// Subject DN, preserving multi-value
+    /// RDNs like
+    /// `CN=alice,OU=analysts,OU=finance,OU=remote`.
+    /// `principal_ou` continues to hold the
+    /// FIRST OU (backward-compat); this field
+    /// exposes the full set for dashboards
+    /// wanting to aggregate across every
+    /// department tag an operator attached to
+    /// the cert. Empty when the Subject had
+    /// zero OUs; skipped from JSON when empty
+    /// so pre-0442 readers keep working.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principal_ou_all: Vec<String>,
     /// ADR 0416 — SPIFFE URI (or any
     /// SubjectAltName URI) forwarded via the
     /// Envoy XFCC `URI=` key. Common Istio
@@ -240,6 +254,7 @@ mod tests {
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
             principal_ou: None,
+            principal_ou_all: Vec::new(),
             principal_uri: None,
         })
         .unwrap();
@@ -273,6 +288,7 @@ mod tests {
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
             principal_ou: None,
+            principal_ou_all: Vec::new(),
             principal_uri: None,
         }).unwrap();
         log.record(&AuditEntry {
@@ -292,6 +308,7 @@ mod tests {
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
             principal_ou: None,
+            principal_ou_all: Vec::new(),
             principal_uri: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -335,6 +352,7 @@ mod tests {
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
             principal_ou: None,
+            principal_ou_all: Vec::new(),
             principal_uri: None,
         }).unwrap();
         log.record(&AuditEntry {
@@ -354,6 +372,7 @@ mod tests {
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
             principal_ou: None,
+            principal_ou_all: Vec::new(),
             principal_uri: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();

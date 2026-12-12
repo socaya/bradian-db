@@ -2038,6 +2038,7 @@ impl WireServer {
                 // path doesn't populate it today.
                 phase_engine_us: None,
                 principal_ou: None,
+                principal_ou_all: Vec::new(),
                 principal_uri: None,
             };
             // Audit write failures are logged, not

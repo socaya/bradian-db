@@ -58,6 +58,7 @@ fn sample_entry_as(ts: i64, action: &str, principal: &str) -> AuditEntry {
         cancel_cause: None,
         phase_engine_us: None,
         principal_ou: None,
+        principal_ou_all: Vec::new(),
         principal_uri: None,
     }
 }

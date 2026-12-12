@@ -131,7 +131,12 @@ pub async fn require_bootstrap_admin(
                                             .find(|s| !s.is_empty())
                                     });
                                 (Some(d.cn.clone()),
-                                    Some(XfccDetails { cn: d.cn, ou: d.ou, uri }))
+                                    Some(XfccDetails {
+                                        cn: d.cn,
+                                        ou: d.ou,
+                                        ou_all: d.ou_all,
+                                        uri,
+                                    }))
                             }
                             None => (None, None),
                         }
@@ -193,6 +198,7 @@ pub async fn require_bootstrap_admin(
                                             cancel_cause: Some("spiffe_mismatch".into()),
                                             phase_engine_us: None,
                                             principal_ou: d.ou.clone(),
+                                            principal_ou_all: d.ou_all.clone(),
                                             principal_uri: None,
                                         });
                                     }
@@ -252,6 +258,7 @@ pub async fn require_bootstrap_admin(
                                         cancel_cause: Some("spiffe_mismatch".into()),
                                         phase_engine_us: None,
                                         principal_ou: d.ou.clone(),
+                                        principal_ou_all: d.ou_all.clone(),
                                         principal_uri: None,
                                     });
                                 }
@@ -352,6 +359,12 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
 pub(crate) struct XfccDetails {
     pub(crate) cn:  String,
     pub(crate) ou:  Option<String>,
+    /// ADR 0442 — every OU= RDN in the order
+    /// it appeared in the Subject. `ou` above
+    /// is the FIRST one (backward-compat);
+    /// this list is the complete multi-value
+    /// set. Empty when the Subject had none.
+    pub(crate) ou_all: Vec<String>,
     pub(crate) uri: Option<String>,
 }
 
@@ -360,7 +373,7 @@ pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
     let last = entries.into_iter().last()?;
     let pairs = split_top_level(last.trim(), ';');
     let mut cn: Option<String> = None;
-    let mut ou: Option<String> = None;
+    let mut ou_all: Vec<String> = Vec::new();
     let mut uri: Option<String> = None;
     for pair in pairs {
         let Some((k_raw, v_raw)) = pair.split_once('=') else { continue };
@@ -377,8 +390,8 @@ pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
                 if dv.is_empty() { continue; }
                 if dk.eq_ignore_ascii_case("cn") && cn.is_none() {
                     cn = Some(dv);
-                } else if dk.eq_ignore_ascii_case("ou") && ou.is_none() {
-                    ou = Some(dv);
+                } else if dk.eq_ignore_ascii_case("ou") {
+                    ou_all.push(dv);
                 }
             }
         } else if k.eq_ignore_ascii_case("uri") && uri.is_none() {
@@ -390,7 +403,10 @@ pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
             }
         }
     }
-    cn.map(|cn| XfccDetails { cn, ou, uri })
+    cn.map(|cn| {
+        let ou = ou_all.first().cloned();
+        XfccDetails { cn, ou, ou_all, uri }
+    })
 }
 
 /// ADR 0412 — parse a plain DN like
@@ -422,11 +438,14 @@ pub(crate) fn parse_subject_dn_cn(raw: &str) -> Option<String> {
 pub(crate) struct SubjectDnDetails {
     pub(crate) cn: String,
     pub(crate) ou: Option<String>,
+    /// ADR 0442 — every OU= RDN; see
+    /// `XfccDetails.ou_all`.
+    pub(crate) ou_all: Vec<String>,
 }
 
 pub(crate) fn parse_subject_dn_full(raw: &str) -> Option<SubjectDnDetails> {
     let mut cn: Option<String> = None;
-    let mut ou: Option<String> = None;
+    let mut ou_all: Vec<String> = Vec::new();
     for dn_pair in split_dn_components(raw) {
         let Some((k, v)) = dn_pair.split_once('=') else { continue };
         let k = k.trim();
@@ -434,11 +453,14 @@ pub(crate) fn parse_subject_dn_full(raw: &str) -> Option<SubjectDnDetails> {
         if v.is_empty() { continue; }
         if k.eq_ignore_ascii_case("cn") && cn.is_none() {
             cn = Some(v);
-        } else if k.eq_ignore_ascii_case("ou") && ou.is_none() {
-            ou = Some(v);
+        } else if k.eq_ignore_ascii_case("ou") {
+            ou_all.push(v);
         }
     }
-    cn.map(|cn| SubjectDnDetails { cn, ou })
+    cn.map(|cn| {
+        let ou = ou_all.first().cloned();
+        SubjectDnDetails { cn, ou, ou_all }
+    })
 }
 
 /// ADR 0413 — split a DN string on top-level
@@ -665,6 +687,51 @@ mod tests {
     #[test]
     fn parse_xfcc_full_none_without_cn() {
         assert_eq!(parse_xfcc_full(r#"Hash=aa;Subject="O=acme,OU=ops""#), None);
+    }
+
+    // ---------- ADR 0442: multi-OU parsing ----------
+
+    #[test]
+    fn parse_xfcc_full_collects_every_ou_in_order() {
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=alice,OU=analysts,OU=finance,OU=remote""#);
+        let d = got.unwrap();
+        assert_eq!(d.cn, "alice");
+        // Backward-compat: `ou` still returns the first OU.
+        assert_eq!(d.ou.as_deref(), Some("analysts"));
+        // ADR 0442: full set in Subject order.
+        assert_eq!(d.ou_all, vec!["analysts", "finance", "remote"]);
+    }
+
+    #[test]
+    fn parse_subject_dn_full_collects_every_ou_in_order() {
+        let got = parse_subject_dn_full(
+            "CN=bob,OU=ops,OU=mesh,OU=prod");
+        let d = got.unwrap();
+        assert_eq!(d.cn, "bob");
+        assert_eq!(d.ou.as_deref(), Some("ops"));
+        assert_eq!(d.ou_all, vec!["ops", "mesh", "prod"]);
+    }
+
+    #[test]
+    fn parse_xfcc_full_single_ou_still_sets_both_fields() {
+        // Backward-compat witness: a Subject with a
+        // single OU populates `ou` AND a one-element
+        // `ou_all`.
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=carol,OU=analysts""#);
+        let d = got.unwrap();
+        assert_eq!(d.ou.as_deref(), Some("analysts"));
+        assert_eq!(d.ou_all, vec!["analysts"]);
+    }
+
+    #[test]
+    fn parse_xfcc_full_no_ou_leaves_both_fields_empty() {
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=dave""#);
+        let d = got.unwrap();
+        assert!(d.ou.is_none());
+        assert!(d.ou_all.is_empty());
     }
 
     #[test]

@@ -980,9 +980,9 @@ async fn wire_execute(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
-    let (principal_ou_at, principal_uri_at) = match &xfcc {
-        Some(axum::Extension(d)) => (d.ou.clone(), d.uri.clone()),
-        None => (None, None),
+    let (principal_ou_at, principal_ou_all_at, principal_uri_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone()),
+        None => (None, Vec::new(), None),
     };
     let target = audit_target_of(&sql);
 
@@ -1038,6 +1038,7 @@ async fn wire_execute(
                                 cancel_cause: Some("pressure_deny".into()),
                             phase_engine_us: Some(phase_engine_us),
                                 principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                                 principal_uri: principal_uri_at.clone(),
                             });
                         }
@@ -1071,6 +1072,7 @@ async fn wire_execute(
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }
@@ -1102,6 +1104,7 @@ async fn wire_execute(
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }
@@ -1136,6 +1139,7 @@ async fn wire_execute(
                     cancel_cause: cause.clone(),
                     phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }
@@ -1292,9 +1296,9 @@ async fn wire_stream(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
-    let (principal_ou_at, principal_uri_at) = match &xfcc {
-        Some(axum::Extension(d)) => (d.ou.clone(), d.uri.clone()),
-        None => (None, None),
+    let (principal_ou_at, principal_ou_all_at, principal_uri_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone()),
+        None => (None, Vec::new(), None),
     };
     let target = audit_target_of(&sql);
 
@@ -1353,6 +1357,7 @@ async fn wire_stream(
                             cancel_cause: Some("pressure_deny".into()),
                             phase_engine_us: Some(phase_engine_us),
                             principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                             principal_uri: principal_uri_at.clone(),
                         });
                     }
@@ -1400,6 +1405,7 @@ async fn wire_stream(
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }
@@ -1428,6 +1434,7 @@ async fn wire_stream(
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }
@@ -1454,6 +1461,7 @@ async fn wire_stream(
                     cancel_cause: cause.clone(),
                     phase_engine_us: Some(phase_engine_us),
                     principal_ou: principal_ou_at.clone(),
+                                principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                 });
             }

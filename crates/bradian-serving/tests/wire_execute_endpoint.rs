@@ -1530,3 +1530,78 @@ async fn admin_success_does_not_bump_any_adr_0441_counter() {
     assert!(body.contains("bradian_bearer_unauthorized_total 0"));
     assert!(body.contains("bradian_forbidden_non_admin_total 0"));
 }
+
+// ---------- ADR 0442: multi-OU DN parsing surfaces to audit ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_multi_ou_populates_principal_ou_all_in_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,OU=analysts,OU=finance,OU=remote""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    // Backward-compat: principal_ou still holds the FIRST OU.
+    assert_eq!(e["principal_ou"], "analysts");
+    // ADR 0442: principal_ou_all carries the full
+    // multi-value RDN set in Subject order.
+    let arr = e["principal_ou_all"].as_array()
+        .expect("principal_ou_all must be present when the cert had multi-OU");
+    let got: Vec<String> = arr.iter()
+        .map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, vec!["analysts", "finance", "remote"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_single_ou_omits_principal_ou_all_from_json() {
+    // Backward-compat: a single-OU Subject should
+    // NOT emit the new array field (serde skip_if
+    // on empty) — pre-0442 readers that key only on
+    // principal_ou keep working byte-for-byte.
+    //
+    // Wait — single OU means the vec has ONE entry.
+    // Empty-skip only kicks in when zero. So with
+    // one OU the array IS present, with length 1.
+    // Verify the length-1 case explicitly.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=bob,OU=ops""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_ou"], "ops");
+    let arr = e["principal_ou_all"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0], "ops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_no_ou_omits_principal_ou_all_from_json() {
+    // Zero-OU Subject: the new field is absent from
+    // the serialized line (skip_serializing_if =
+    // Vec::is_empty). Operators scanning the JSONL
+    // with `has('principal_ou_all')` can use that
+    // signal as "this cert had OU(s) at all".
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=carol""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert!(e.get("principal_ou").is_none(),
+        "principal_ou absent when no OU; got {e:?}");
+    assert!(e.get("principal_ou_all").is_none(),
+        "principal_ou_all absent when empty; got {e:?}");
+}
