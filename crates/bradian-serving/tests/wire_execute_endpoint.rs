@@ -979,3 +979,78 @@ async fn spiffe_strict_mode_writes_spiffe_rejected_audit_before_403() {
     assert!(detail.contains("expected_prefix=spiffe://cluster.local/"),
         "detail must show the expected prefix; got {detail}");
 }
+
+// ---------- ADR 0424: Prometheus spiffe_rejected counter ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_prometheus_counter_bumps_on_strict_rejection() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    // Fire two mismatched requests.
+    for _ in 0..2 {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert",
+                    r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+                .body(axum::body::Body::from(
+                    r#"{"sql":"SELECT 1"}"#.to_string(),
+                )).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    // Scrape /metrics and confirm the counter is
+    // at 2.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rejected_total 2"),
+        "metric should be at 2 after two strict rejections; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_counter_stays_zero_when_no_rejections() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    // One matching request + one with no URI;
+    // neither should bump the counter.
+    for header in [
+        r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/ns/db/sa/alice"#,
+        r#"Hash=aa;Subject="CN=alice""#,
+    ] {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert", header)
+                .body(axum::body::Body::from(
+                    r#"{"sql":"SELECT 1"}"#.to_string(),
+                )).unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rejected_total 0"),
+        "counter should stay at 0 when no rejections fired; body=\n{body}");
+}

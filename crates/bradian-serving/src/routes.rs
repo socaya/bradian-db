@@ -94,6 +94,19 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         }
         body.push_str(&wire.stats_prometheus());
     }
+    // ADR 0424 — append the SPIFFE rejection
+    // counter. Independent of the wire-server
+    // exposition because the counter lives on the
+    // HTTP auth middleware, not the TCP wire.
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let spiffe_rejected = state.spiffe_rejected_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_spiffe_rejected_total requests rejected by the ADR 0422 SPIFFE strict-mode gate\n\
+         # TYPE bradian_spiffe_rejected_total counter\n\
+         bradian_spiffe_rejected_total {spiffe_rejected}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],

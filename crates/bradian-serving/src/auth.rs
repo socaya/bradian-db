@@ -101,6 +101,12 @@ pub async fn require_bootstrap_admin(
                                 // default (false) drops
                                 // the URI and serves.
                                 if *state.reject_on_spiffe_mismatch.read() {
+                                    // ADR 0424 — bump the
+                                    // Prometheus counter
+                                    // before writing audit
+                                    // + returning 403.
+                                    state.spiffe_rejected_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     // ADR 0423 — preserve a
                                     // server-side trace of
                                     // the rejected request

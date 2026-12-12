@@ -131,6 +131,14 @@ pub struct ServerState {
     /// URI. Default `false` preserves ADR 0418
     /// behaviour (suppress + serve).
     pub reject_on_spiffe_mismatch: RwLock<bool>,
+    /// ADR 0424 — monotonic counter of SPIFFE
+    /// trust-domain rejections (the ADR 0422 /
+    /// 0423 strict-mode 403 path). Surfaces in
+    /// `/metrics` as
+    /// `bradian_spiffe_rejected_total`. Dashboards
+    /// can `rate()` this to alert on rejection
+    /// spikes without parsing audit JSONL.
+    pub spiffe_rejected_total: std::sync::atomic::AtomicU64,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -238,6 +246,7 @@ impl ServerState {
             trusted_spiffe_trust_domain: RwLock::new(None),
             trusted_san_uri_header: RwLock::new(None),
             reject_on_spiffe_mismatch: RwLock::new(false),
+            spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
