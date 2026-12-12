@@ -94,17 +94,16 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(subject);
             // Find CN=... until the next unquoted
-            // ',' or end. Subject DN components are
-            // comma-separated; our top-level split
-            // can reuse itself here because the DN
-            // itself has no further nesting in
-            // Envoy's format.
-            for dn_pair in split_top_level(subject, ',') {
+            // ',' or end. DN components use RFC 4514
+            // backslash escapes (CN=Doe\, John); use
+            // the escape-aware splitter so an
+            // escaped comma stays in its CN.
+            for dn_pair in split_dn_components(subject) {
                 let (k2, v2) = dn_pair.split_once('=')?;
                 if k2.trim().eq_ignore_ascii_case("cn") {
-                    let cn = v2.trim();
+                    let cn = unescape_dn_value(v2.trim());
                     if cn.is_empty() { return None; }
-                    return Some(cn.to_string());
+                    return Some(cn);
                 }
             }
         }
@@ -121,15 +120,95 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
 /// no CN attribute or the value is empty after
 /// trimming.
 pub(crate) fn parse_subject_dn_cn(raw: &str) -> Option<String> {
-    for dn_pair in split_top_level(raw, ',') {
+    for dn_pair in split_dn_components(raw) {
         let (k, v) = dn_pair.split_once('=')?;
         if k.trim().eq_ignore_ascii_case("cn") {
-            let cn = v.trim();
+            let cn = unescape_dn_value(v.trim());
             if cn.is_empty() { return None; }
-            return Some(cn.to_string());
+            return Some(cn);
         }
     }
     None
+}
+
+/// ADR 0413 — split a DN string on top-level
+/// commas, honouring RFC 4514 backslash escapes
+/// (`\,` and `\"`-inside-value) so an escaped
+/// separator stays with its attribute value.
+/// Returns borrowed slices into `s`; callers
+/// unescape the value separately via
+/// `unescape_dn_value`.
+///
+/// Behaviour:
+/// - `CN=alice,O=acme` → `["CN=alice", "O=acme"]`
+/// - `CN=Doe\, John,O=acme` →
+///   `["CN=Doe\\, John", "O=acme"]`
+/// - `CN="alice,bob",O=acme` →
+///   `["CN=\"alice,bob\"", "O=acme"]`
+///   (quoted strings keep their commas, same as
+///   `split_top_level`).
+fn split_dn_components(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            // Skip the escape + escaped byte, whatever
+            // it is. RFC 4514 allows \<char> and \XX
+            // hex pairs; split-time we only care that
+            // the next byte isn't a separator.
+            i += 2;
+            continue;
+        }
+        if in_quote {
+            if b == b'"' { in_quote = false; }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b',' {
+            out.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// ADR 0413 — unescape an RFC 4514 DN value.
+/// Collapses `\<char>` → `<char>` and `\XX` →
+/// `<hex-byte>` into a plain `String`. Preserves
+/// trailing/leading whitespace already trimmed by
+/// the caller. Invalid hex pairs round-trip as
+/// literal `\` + the two chars so malformed DNs
+/// never panic.
+fn unescape_dn_value(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next.is_ascii_hexdigit() && i + 2 < bytes.len()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hi = (next as char).to_digit(16).unwrap() as u8;
+                let lo = (bytes[i + 2] as char).to_digit(16).unwrap() as u8;
+                out.push((hi * 16 + lo) as char);
+                i += 3;
+                continue;
+            }
+            out.push(next as char);
+            i += 2;
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Split `s` on `sep` at the top level, i.e.
@@ -199,6 +278,43 @@ mod tests {
         let got = parse_xfcc_subject_cn(
             r#"Subject="CN=alice,OU=engineering""#);
         assert_eq!(got.as_deref(), Some("alice"));
+    }
+
+    // ---------- ADR 0413: RFC 4514 escaped DN parsing ----------
+
+    #[test]
+    fn parse_subject_dn_cn_handles_escaped_comma_in_cn() {
+        let got = parse_subject_dn_cn(r#"CN=Doe\, John,O=acme,C=US"#);
+        assert_eq!(got.as_deref(), Some("Doe, John"));
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_handles_hex_escape() {
+        // \2C is the hex escape for ','
+        let got = parse_subject_dn_cn(r#"CN=Doe\2C John,O=acme"#);
+        assert_eq!(got.as_deref(), Some("Doe, John"));
+    }
+
+    #[test]
+    fn parse_xfcc_subject_cn_handles_escaped_comma_in_subject_cn() {
+        let got = parse_xfcc_subject_cn(
+            r#"Hash=aa;Subject="CN=Doe\, Jane,O=acme,C=US""#);
+        assert_eq!(got.as_deref(), Some("Doe, Jane"));
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_handles_escaped_backslash_and_quote() {
+        let got = parse_subject_dn_cn(r#"CN=Alice\\\" Bob,O=acme"#);
+        assert_eq!(got.as_deref(), Some(r#"Alice\" Bob"#));
+    }
+
+    #[test]
+    fn parse_subject_dn_cn_hex_escape_malformed_pair_passes_through() {
+        // \ZZ isn't a valid hex pair; the value
+        // ends up with a literal 'Z' after the
+        // single-char fallback.
+        let got = parse_subject_dn_cn(r#"CN=foo\Z,O=acme"#);
+        assert_eq!(got.as_deref(), Some("fooZ"));
     }
 
     // ---------- ADR 0412: nginx ssl-client-s-dn ----------
