@@ -32,16 +32,30 @@ pub async fn require_bootstrap_admin(
             if let Some(raw) = request.headers().get(&name)
                 .and_then(|v| v.to_str().ok())
             {
-                let cn: Option<String> = match cfg.format {
+                // ADR 0416 — when the format is
+                // XfccSubjectCn, pull the full
+                // XfccDetails so handlers can surface
+                // OU + URI in audit. Other formats
+                // only yield CN.
+                let (cn, details): (Option<String>, Option<XfccDetails>) = match cfg.format {
                     TrustedHeaderFormat::Raw => {
                         let trimmed = raw.trim();
-                        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+                        if trimmed.is_empty() { (None, None) }
+                        else { (Some(trimmed.to_string()), None) }
                     }
-                    TrustedHeaderFormat::XfccSubjectCn => parse_xfcc_subject_cn(raw),
-                    TrustedHeaderFormat::SubjectDnCn   => parse_subject_dn_cn(raw),
+                    TrustedHeaderFormat::XfccSubjectCn => {
+                        match parse_xfcc_full(raw) {
+                            Some(d) => (Some(d.cn.clone()), Some(d)),
+                            None    => (None, None),
+                        }
+                    }
+                    TrustedHeaderFormat::SubjectDnCn => (parse_subject_dn_cn(raw), None),
                 };
                 if let Some(cn) = cn {
                     principal.id = cn;
+                }
+                if let Some(d) = details {
+                    request.extensions_mut().insert(d);
                 }
             }
         }
@@ -75,6 +89,7 @@ pub async fn require_bootstrap_admin(
 /// — the middleware falls back to the bearer-token
 /// identity in that case, same as an absent
 /// header.
+#[allow(dead_code)] // ADR 0416 — the middleware uses parse_xfcc_full now; keep this thin accessor as the backward-compat surface for callers that only want the CN.
 pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
     // Split top-level entries on unquoted ','. We
     // track whether we're inside a double-quoted
@@ -130,14 +145,12 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
 /// today and future ADRs can thread OU / URI
 /// into audit or RBAC.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // ADR 0415 — exposed as a parser; audit/RBAC integration is a follow-up.
 pub(crate) struct XfccDetails {
     pub(crate) cn:  String,
     pub(crate) ou:  Option<String>,
     pub(crate) uri: Option<String>,
 }
 
-#[allow(dead_code)] // ADR 0415 — see XfccDetails.
 pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
     let entries = split_top_level(raw, ',');
     let last = entries.into_iter().last()?;

@@ -147,6 +147,24 @@ pub struct AuditEntry {
     /// Absent on every other action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_cause: Option<String>,
+    /// ADR 0416 — Subject DN OU component of the
+    /// client's mTLS cert when the trusted-upstream
+    /// header forwards one (ADR 0415 parser).
+    /// Operators encode roles in OU
+    /// (`OU=analysts`, `OU=ops`); exposing it in
+    /// audit lets dashboards aggregate by role
+    /// without needing to key on CN directly.
+    /// Absent when no XFCC header was parsed or
+    /// the Subject had no OU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_ou: Option<String>,
+    /// ADR 0416 — SPIFFE URI (or any
+    /// SubjectAltName URI) forwarded via the
+    /// Envoy XFCC `URI=` key. Common Istio
+    /// pattern: `spiffe://cluster.local/ns/db/sa/alice`.
+    /// Absent when no URI was present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_uri: Option<String>,
     /// ADR 0398 — microseconds the handler spent
     /// INSIDE `SqlEngine::execute_with_control`
     /// (parse + plan + scan + emit, lumped since
@@ -221,6 +239,8 @@ mod tests {
             cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
+            principal_ou: None,
+            principal_uri: None,
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -252,6 +272,8 @@ mod tests {
             cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
+            principal_ou: None,
+            principal_uri: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -269,6 +291,8 @@ mod tests {
             cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
+            principal_ou: None,
+            principal_uri: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -310,6 +334,8 @@ mod tests {
             cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
+            principal_ou: None,
+            principal_uri: None,
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -327,6 +353,8 @@ mod tests {
             cells_by_type: None,
             deadline_ms: None,
             cancel_cause: None, phase_engine_us: None,
+            principal_ou: None,
+            principal_uri: None,
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();

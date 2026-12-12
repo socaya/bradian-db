@@ -623,3 +623,59 @@ async fn subject_dn_header_without_cn_falls_back_to_bearer() {
     let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
     assert_eq!(e["principal_id"], "bootstrap-admin");
 }
+
+// ---------- ADR 0416: XFCC OU + URI threaded into audit ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_ou_and_uri_land_in_audit_entry() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (status, _body) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,OU=analysts,O=acme";URI=spiffe://cluster.local/ns/db/sa/alice"#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "analysts");
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_without_ou_or_uri_omits_fields_in_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        // Subject has CN only; no URI key.
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,O=acme""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    // Fields serialize as absent on None (serde skip_serializing_if).
+    assert!(e.get("principal_ou").is_none() || e["principal_ou"].is_null());
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_xfcc_header_configured_leaves_fields_absent() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    // No attach_xfcc_header; middleware never
+    // parses even if a stray header is present.
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mallory,OU=attacker""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "bootstrap-admin");
+    assert!(e.get("principal_ou").is_none() || e["principal_ou"].is_null());
+}

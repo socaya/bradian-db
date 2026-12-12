@@ -57,6 +57,8 @@ fn sample_entry_as(ts: i64, action: &str, principal: &str) -> AuditEntry {
         deadline_ms: Some(5_000),
         cancel_cause: None,
         phase_engine_us: None,
+        principal_ou: None,
+        principal_uri: None,
     }
 }
 

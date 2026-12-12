@@ -595,6 +595,7 @@ pub enum WireExecuteResponse {
 async fn wire_execute(
     State(state): State<SharedState>,
     axum::Extension(principal): axum::Extension<bradian_security::Principal>,
+    xfcc: Option<axum::Extension<crate::auth::XfccDetails>>,
     Json(req): Json<WireExecuteRequest>,
 ) -> Result<Json<WireExecuteResponse>, ApiErrorResponse> {
     use std::sync::Arc;
@@ -704,6 +705,10 @@ async fn wire_execute(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
+    let (principal_ou_at, principal_uri_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.uri.clone()),
+        None => (None, None),
+    };
     let target = audit_target_of(&sql);
 
     let memory_pressure = state.memory_pressure.read().clone();
@@ -757,6 +762,8 @@ async fn wire_execute(
                                 deadline_ms,
                                 cancel_cause: Some("pressure_deny".into()),
                             phase_engine_us: Some(phase_engine_us),
+                                principal_ou: principal_ou_at.clone(),
+                                principal_uri: principal_uri_at.clone(),
                             });
                         }
                         return Ok(Json(WireExecuteResponse::ErrorMsg {
@@ -788,6 +795,8 @@ async fn wire_execute(
                     deadline_ms,
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
             WireExecuteResponse::RowSet {
@@ -817,6 +826,8 @@ async fn wire_execute(
                     deadline_ms,
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
             WireExecuteResponse::Command {
@@ -849,6 +860,8 @@ async fn wire_execute(
                     deadline_ms,
                     cancel_cause: cause.clone(),
                     phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
             WireExecuteResponse::ErrorMsg {
@@ -921,6 +934,7 @@ pub enum WireStreamFrame {
 async fn wire_stream(
     State(state): State<SharedState>,
     axum::Extension(principal): axum::Extension<bradian_security::Principal>,
+    xfcc: Option<axum::Extension<crate::auth::XfccDetails>>,
     Json(req): Json<WireExecuteRequest>,
 ) -> Result<axum::response::Response, ApiErrorResponse> {
     use std::sync::Arc;
@@ -1003,6 +1017,10 @@ async fn wire_stream(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
+    let (principal_ou_at, principal_uri_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.uri.clone()),
+        None => (None, None),
+    };
     let target = audit_target_of(&sql);
 
     // ADR 0395 + 0404 — collect frames as a list;
@@ -1059,6 +1077,8 @@ async fn wire_stream(
                             deadline_ms,
                             cancel_cause: Some("pressure_deny".into()),
                             phase_engine_us: Some(phase_engine_us),
+                            principal_ou: principal_ou_at.clone(),
+                            principal_uri: principal_uri_at.clone(),
                         });
                     }
                     push(&mut body, WireStreamFrame::Error {
@@ -1104,6 +1124,8 @@ async fn wire_stream(
                     deadline_ms,
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
         }
@@ -1130,6 +1152,8 @@ async fn wire_stream(
                     deadline_ms,
                     cancel_cause: None,
                             phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
         }
@@ -1154,6 +1178,8 @@ async fn wire_stream(
                     deadline_ms,
                     cancel_cause: cause.clone(),
                     phase_engine_us: Some(phase_engine_us),
+                    principal_ou: principal_ou_at.clone(),
+                    principal_uri: principal_uri_at.clone(),
                 });
             }
             push(&mut body, WireStreamFrame::Error {
