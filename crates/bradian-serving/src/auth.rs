@@ -111,6 +111,71 @@ pub(crate) fn parse_xfcc_subject_cn(raw: &str) -> Option<String> {
     None
 }
 
+/// ADR 0415 — richer XFCC extract. In addition
+/// to the ADR 0402 CN, pull the optional OU
+/// (operator role hint — many deployments encode
+/// "analyst" / "ops" / "admin" into the cert's
+/// OU) and the optional SPIFFE URI (common in
+/// Istio / Linkerd / Consul-Connect: the
+/// `spiffe://trust-domain/workload-id` identity
+/// attached to a workload's cert as a
+/// SubjectAltName `URI=...` entry forwarded by
+/// Envoy in the `URI=` XFCC key).
+///
+/// Returns `None` when a valid XFCC with CN
+/// can't be parsed (same contract as
+/// `parse_xfcc_subject_cn`). Operators who only
+/// care about CN keep using the simpler
+/// function; the auth middleware reads CN
+/// today and future ADRs can thread OU / URI
+/// into audit or RBAC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // ADR 0415 — exposed as a parser; audit/RBAC integration is a follow-up.
+pub(crate) struct XfccDetails {
+    pub(crate) cn:  String,
+    pub(crate) ou:  Option<String>,
+    pub(crate) uri: Option<String>,
+}
+
+#[allow(dead_code)] // ADR 0415 — see XfccDetails.
+pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
+    let entries = split_top_level(raw, ',');
+    let last = entries.into_iter().last()?;
+    let pairs = split_top_level(last.trim(), ';');
+    let mut cn: Option<String> = None;
+    let mut ou: Option<String> = None;
+    let mut uri: Option<String> = None;
+    for pair in pairs {
+        let Some((k_raw, v_raw)) = pair.split_once('=') else { continue };
+        let k = k_raw.trim();
+        let v = v_raw.trim();
+        if k.eq_ignore_ascii_case("subject") {
+            let subject = v.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(v);
+            for dn_pair in split_dn_components(subject) {
+                let Some((dk, dv)) = dn_pair.split_once('=') else { continue };
+                let dk = dk.trim();
+                let dv = unescape_dn_value(dv.trim());
+                if dv.is_empty() { continue; }
+                if dk.eq_ignore_ascii_case("cn") && cn.is_none() {
+                    cn = Some(dv);
+                } else if dk.eq_ignore_ascii_case("ou") && ou.is_none() {
+                    ou = Some(dv);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("uri") && uri.is_none() {
+            let v = v.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(v);
+            if !v.is_empty() {
+                uri = Some(v.to_string());
+            }
+        }
+    }
+    cn.map(|cn| XfccDetails { cn, ou, uri })
+}
+
 /// ADR 0412 — parse a plain DN like
 /// `CN=alice,O=acme,C=US` and return the CN
 /// value. Matches nginx's `ssl-client-s-dn`
@@ -277,6 +342,71 @@ mod tests {
         // when the next unquoted `,` arrives.
         let got = parse_xfcc_subject_cn(
             r#"Subject="CN=alice,OU=engineering""#);
+        assert_eq!(got.as_deref(), Some("alice"));
+    }
+
+    // ---------- ADR 0415: XFCC full detail ----------
+
+    #[test]
+    fn parse_xfcc_full_extracts_cn_ou_uri_from_istio_style_entry() {
+        // Envoy/Istio typical cert carries all three.
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=alice,OU=analysts,O=acme,C=US";URI=spiffe://cluster.local/ns/db/sa/alice"#);
+        let d = got.unwrap();
+        assert_eq!(d.cn,  "alice");
+        assert_eq!(d.ou.as_deref(),  Some("analysts"));
+        assert_eq!(d.uri.as_deref(), Some("spiffe://cluster.local/ns/db/sa/alice"));
+    }
+
+    #[test]
+    fn parse_xfcc_full_without_ou_returns_none_for_ou() {
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=alice,O=acme,C=US""#);
+        let d = got.unwrap();
+        assert_eq!(d.cn, "alice");
+        assert_eq!(d.ou, None);
+        assert_eq!(d.uri, None);
+    }
+
+    #[test]
+    fn parse_xfcc_full_quoted_uri() {
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=alice,OU=ops";URI="https://id.example/alice""#);
+        let d = got.unwrap();
+        assert_eq!(d.uri.as_deref(), Some("https://id.example/alice"));
+    }
+
+    #[test]
+    fn parse_xfcc_full_chain_takes_last_entry() {
+        let got = parse_xfcc_full(
+            r#"Hash=a;Subject="CN=proxy,OU=mesh";URI=spiffe://mesh/proxy, Hash=b;Subject="CN=bob,OU=ops";URI=spiffe://mesh/bob"#);
+        let d = got.unwrap();
+        assert_eq!(d.cn,  "bob");
+        assert_eq!(d.ou.as_deref(),  Some("ops"));
+        assert_eq!(d.uri.as_deref(), Some("spiffe://mesh/bob"));
+    }
+
+    #[test]
+    fn parse_xfcc_full_handles_rfc4514_escaped_comma_in_ou() {
+        let got = parse_xfcc_full(
+            r#"Hash=aa;Subject="CN=alice,OU=Ops\, SRE""#);
+        let d = got.unwrap();
+        assert_eq!(d.cn,  "alice");
+        assert_eq!(d.ou.as_deref(),  Some("Ops, SRE"));
+    }
+
+    #[test]
+    fn parse_xfcc_full_none_without_cn() {
+        assert_eq!(parse_xfcc_full(r#"Hash=aa;Subject="O=acme,OU=ops""#), None);
+    }
+
+    #[test]
+    fn parse_xfcc_subject_cn_still_returns_just_the_cn() {
+        // Backward-compat: ADR 0402's thin accessor
+        // keeps its original signature and
+        // behaviour.
+        let got = parse_xfcc_subject_cn(
+            r#"Hash=aa;Subject="CN=alice,OU=analysts";URI=spiffe://x/alice"#);
         assert_eq!(got.as_deref(), Some("alice"));
     }
 
