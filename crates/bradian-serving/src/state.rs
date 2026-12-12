@@ -95,6 +95,24 @@ pub struct ServerState {
     /// termination (making the header unnecessary)
     /// is a separate follow-up.
     pub trusted_principal_header: RwLock<Option<TrustedHeaderConfig>>,
+    /// ADR 0418 — optional SPIFFE trust-domain
+    /// allow-list for URIs forwarded via the XFCC
+    /// `URI=` key. When set, audit's
+    /// `principal_uri` is populated ONLY when the
+    /// parsed URI starts with
+    /// `spiffe://<trust_domain>/`. Mismatched URIs
+    /// drop silently; CN and OU still apply. `None`
+    /// preserves pre-0418 behaviour (any URI is
+    /// echoed to audit verbatim).
+    ///
+    /// **Operator responsibility:** picking the
+    /// trust-domain string is deployment policy. A
+    /// misconfigured proxy that forwards SPIFFE IDs
+    /// from a different trust zone would otherwise
+    /// write arbitrary workload identities into the
+    /// audit log; the allow-list makes that
+    /// explicit.
+    pub trusted_spiffe_trust_domain: RwLock<Option<String>>,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -184,6 +202,7 @@ impl ServerState {
             memory_pressure: RwLock::new(None),
             inflight_requests: parking_lot::Mutex::new(HashMap::new()),
             trusted_principal_header: RwLock::new(None),
+            trusted_spiffe_trust_domain: RwLock::new(None),
         })
     }
 
@@ -224,6 +243,16 @@ impl ServerState {
             name:   name.into(),
             format: TrustedHeaderFormat::SubjectDnCn,
         });
+    }
+
+    /// ADR 0418 — install a SPIFFE trust-domain
+    /// allow-list. XFCC URIs that don't match
+    /// `spiffe://<trust_domain>/...` get dropped
+    /// (CN + OU still populate audit; only the URI
+    /// is suppressed). Mirrors the
+    /// `attach_*_header` pattern.
+    pub fn attach_spiffe_trust_domain(&self, trust_domain: impl Into<String>) {
+        *self.trusted_spiffe_trust_domain.write() = Some(trust_domain.into());
     }
 
     /// ADR 0394 — install the memory-pressure harness

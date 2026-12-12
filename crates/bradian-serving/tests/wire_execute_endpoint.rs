@@ -713,3 +713,82 @@ async fn subject_dn_without_ou_omits_ou_in_audit() {
     assert_eq!(e["principal_id"], "alice");
     assert!(e.get("principal_ou").is_none() || e["principal_ou"].is_null());
 }
+
+// ---------- ADR 0418: SPIFFE trust-domain validation ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_uri_matching_trust_domain_lands_in_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,OU=ops";URI=spiffe://cluster.local/ns/db/sa/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+    // CN + OU still populate too.
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "ops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_uri_mismatched_trust_domain_is_suppressed_from_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,OU=ops";URI=spiffe://evil.example/ns/db/sa/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    // CN + OU still populate (the URI check is
+    // narrow — only the URI is suppressed).
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "ops");
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null(),
+        "SPIFFE URI from an untrusted zone must be suppressed; entry={e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_non_spiffe_uri_is_suppressed_when_trust_domain_configured() {
+    // A URI that isn't SPIFFE at all (e.g.
+    // https://...) fails the `spiffe://` prefix
+    // check and gets dropped.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice";URI="https://id.example/alice""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_without_trust_domain_config_leaves_uri_verbatim() {
+    // No attach_spiffe_trust_domain call → URI
+    // passes through unchanged, same as pre-0418
+    // behaviour.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice";URI=spiffe://anything.example/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://anything.example/alice");
+}

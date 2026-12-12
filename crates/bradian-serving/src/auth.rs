@@ -66,7 +66,22 @@ pub async fn require_bootstrap_admin(
                 if let Some(cn) = cn {
                     principal.id = cn;
                 }
-                if let Some(d) = details {
+                if let Some(mut d) = details {
+                    // ADR 0418 — enforce SPIFFE
+                    // trust-domain allow-list.
+                    // Non-matching URIs are
+                    // suppressed from audit so the
+                    // log doesn't carry workload
+                    // identities from untrusted
+                    // zones. CN + OU still apply.
+                    if let Some(trust) = state.trusted_spiffe_trust_domain.read().as_deref() {
+                        if let Some(uri) = &d.uri {
+                            let expected = format!("spiffe://{trust}/");
+                            if !uri.starts_with(&expected) {
+                                d.uri = None;
+                            }
+                        }
+                    }
                     request.extensions_mut().insert(d);
                 }
             }
