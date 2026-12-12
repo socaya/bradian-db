@@ -499,11 +499,18 @@ pub(crate) struct PrincipalAgeStats {
 /// did survives the eviction.
 #[derive(Clone, Debug)]
 pub(crate) struct EvictedPrincipal {
-    pub(crate) name:          String,
-    pub(crate) cause:         &'static str, // "lru" or "ttl"
-    pub(crate) executes_ok:   u64,
-    pub(crate) executes_err:  u64,
-    pub(crate) last_access_ms: i64,
+    pub(crate) name:                 String,
+    pub(crate) cause:                &'static str, // "lru" or "ttl"
+    pub(crate) executes_ok:          u64,
+    pub(crate) executes_err:         u64,
+    /// ADR 0414 — lifetime totals snapshotted at
+    /// eviction time so the audit entry preserves
+    /// the whole per-principal footprint, not just
+    /// execute counts.
+    pub(crate) duration_us_total:    u64,
+    pub(crate) bytes_emitted_total:  u64,
+    pub(crate) rows_returned_total:  u64,
+    pub(crate) last_access_ms:       i64,
 }
 
 pub(crate) struct PrincipalEntry {
@@ -564,13 +571,7 @@ impl PrincipalRegistry {
             {
                 let e = self.entries.remove(&min_key).unwrap();
                 self.evictions_lru = self.evictions_lru.saturating_add(1);
-                Some(EvictedPrincipal {
-                    name:           min_key,
-                    cause:          "lru",
-                    executes_ok:    e.counters.executes_ok.load(std::sync::atomic::Ordering::SeqCst),
-                    executes_err:   e.counters.executes_err.load(std::sync::atomic::Ordering::SeqCst),
-                    last_access_ms: e.last_access_ms,
-                })
+                Some(snapshot_evicted(min_key, "lru", &e))
             } else { None }
         } else { None };
         let c = Arc::new(ServerCounters::default());
@@ -626,15 +627,29 @@ impl PrincipalRegistry {
         for k in to_remove {
             let e = self.entries.remove(&k).unwrap();
             self.evictions_ttl = self.evictions_ttl.saturating_add(1);
-            out.push(EvictedPrincipal {
-                name:           k,
-                cause:          "ttl",
-                executes_ok:    e.counters.executes_ok.load(std::sync::atomic::Ordering::SeqCst),
-                executes_err:   e.counters.executes_err.load(std::sync::atomic::Ordering::SeqCst),
-                last_access_ms: e.last_access_ms,
-            });
+            out.push(snapshot_evicted(k, "ttl", &e));
         }
         out
+    }
+}
+
+/// ADR 0410 + 0414 — snapshot a principal's
+/// terminal counters before removal. ADR 0414
+/// extends the snapshot to include the full
+/// duration / bytes / rows totals so the audit
+/// entry preserves the operational footprint,
+/// not just execute counts.
+fn snapshot_evicted(name: String, cause: &'static str, e: &PrincipalEntry) -> EvictedPrincipal {
+    use std::sync::atomic::Ordering::SeqCst;
+    EvictedPrincipal {
+        name,
+        cause,
+        executes_ok:          e.counters.executes_ok.load(SeqCst),
+        executes_err:         e.counters.executes_err.load(SeqCst),
+        duration_us_total:    e.counters.duration_us_total.load(SeqCst),
+        bytes_emitted_total:  e.counters.bytes_emitted_total.load(SeqCst),
+        rows_returned_total:  e.counters.rows_returned_total.load(SeqCst),
+        last_access_ms:       e.last_access_ms,
     }
 }
 
@@ -1105,12 +1120,20 @@ impl WireServer {
     /// can query the audit log by principal for the
     /// last word on what they did.
     fn record_principal_evicted(&self, ep: &EvictedPrincipal) {
+        // ADR 0414 — detail carries the full
+        // lifetime snapshot so an SIEM reconstructing
+        // after the fact sees bytes/rows/duration too,
+        // not just execute counts.
         self.audit_record(ep.name.as_str(), WireAuditFields {
             action: "principal_evicted",
             target: format!("cause={}", ep.cause),
             detail: Some(format!(
-                "executes_ok={} executes_err={} last_access_ms={}",
-                ep.executes_ok, ep.executes_err, ep.last_access_ms)),
+                "executes_ok={} executes_err={} \
+                 duration_us_total={} bytes_emitted_total={} \
+                 rows_returned_total={} last_access_ms={}",
+                ep.executes_ok, ep.executes_err,
+                ep.duration_us_total, ep.bytes_emitted_total,
+                ep.rows_returned_total, ep.last_access_ms)),
             ..Default::default()
         });
     }

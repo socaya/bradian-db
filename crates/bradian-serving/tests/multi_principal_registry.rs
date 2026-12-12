@@ -346,4 +346,11 @@ async fn lru_eviction_writes_principal_evicted_audit_entry() {
     let detail = evicted["detail"].as_str().unwrap_or("");
     assert!(detail.contains("executes_ok=1"),
         "detail should carry final counters; got {detail}");
+    // ADR 0414 — richer detail: duration/bytes/rows totals.
+    assert!(detail.contains("duration_us_total="),
+        "detail should carry duration_us_total; got {detail}");
+    assert!(detail.contains("bytes_emitted_total="),
+        "detail should carry bytes_emitted_total; got {detail}");
+    assert!(detail.contains("rows_returned_total="),
+        "detail should carry rows_returned_total; got {detail}");
 }
