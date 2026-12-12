@@ -1215,3 +1215,74 @@ async fn spiffe_403_body_truncates_an_absurdly_long_rejected_uri() {
     assert!(msg.contains("…"),
         "message should carry an ellipsis marking the truncation");
 }
+
+// ---------- ADR 0428: spiffe_suppressed audit entry ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_fail_soft_writes_spiffe_suppressed_audit_entry() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    // Default (fail-soft) mode.
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT 1"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice,OU=ops";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter()
+        .find(|e| e["action"] == "spiffe_suppressed")
+        .unwrap_or_else(|| panic!(
+            "expected spiffe_suppressed entry; actions={:?}",
+            entries.iter().map(|e| e["action"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()));
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "ops");
+    assert_eq!(e["cancel_cause"], "spiffe_mismatch");
+    let detail = e["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("spiffe://evil.example/alice"),
+        "detail must carry the attempted URI; got {detail}");
+    assert!(detail.contains("expected_prefix=spiffe://cluster.local/"),
+        "detail must carry the expected prefix; got {detail}");
+    // Fail-soft serves the request; some Execute-
+    // path audit (rows / command / error) also
+    // lands alongside the suppressed entry.
+    let has_execute_path = entries.iter().any(|e| {
+        let a = e["action"].as_str().unwrap_or("");
+        a == "execute_rows" || a == "execute_error" || a == "execute_command"
+    });
+    assert!(has_execute_path,
+        "fail-soft serves the request, so an Execute-path audit must land; got {entries:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_mode_does_not_write_suppressed_audit() {
+    // Strict-mode writes spiffe_rejected (ADR
+    // 0423), NOT spiffe_suppressed. Mutual-
+    // exclusivity between the two audit actions
+    // matches the ADR 0424/0425 counter
+    // behaviour.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    let entries = read_audit_lines(&audit_path);
+    assert!(entries.iter().any(|e| e["action"] == "spiffe_rejected"));
+    assert!(!entries.iter().any(|e| e["action"] == "spiffe_suppressed"),
+        "strict mode must NOT also write spiffe_suppressed; got {entries:?}");
+}

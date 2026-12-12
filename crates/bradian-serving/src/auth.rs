@@ -165,6 +165,40 @@ pub async fn require_bootstrap_admin(
                                 // dropping URIs silently.
                                 state.spiffe_suppressed_total
                                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                // ADR 0428 — mirror ADR 0423's
+                                // per-request audit on the
+                                // fail-soft path too, so SIEM
+                                // investigation isn't blind to
+                                // the specific attempts that
+                                // got dropped silently.
+                                if let Some(log) = state.audit.read().clone() {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64).unwrap_or(0);
+                                    let safe_uri = truncate_uri_for_error(uri);
+                                    let _ = log.record(&bradian_security::AuditEntry {
+                                        timestamp_ms: now_ms,
+                                        principal_id: d.cn.clone(),
+                                        action: "spiffe_suppressed".into(),
+                                        target: "trust-domain".into(),
+                                        plan_fingerprint: None,
+                                        detail: Some(format!(
+                                            "attempted_uri={safe_uri} expected_prefix=spiffe://{trust}/"
+                                        )),
+                                        duration_ms: None,
+                                        duration_us: None,
+                                        rows_returned: None,
+                                        affected_rows: None,
+                                        bytes_emitted: None,
+                                        bytes_by_type: None,
+                                        cells_by_type: None,
+                                        deadline_ms: None,
+                                        cancel_cause: Some("spiffe_mismatch".into()),
+                                        phase_engine_us: None,
+                                        principal_ou: d.ou.clone(),
+                                        principal_uri: None,
+                                    });
+                                }
                                 d.uri = None;
                             }
                         }
