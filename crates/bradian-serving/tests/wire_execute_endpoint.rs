@@ -792,3 +792,63 @@ async fn spiffe_without_trust_domain_config_leaves_uri_verbatim() {
     let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
     assert_eq!(e["principal_uri"], "spiffe://anything.example/alice");
 }
+
+// ---------- ADR 0421: nginx SAN URI sibling header ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_sibling_header_populates_principal_uri() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice,OU=analysts"),
+            ("ssl-client-san-uri", "spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "analysts");
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_without_sibling_header_config_is_ignored() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri", "spiffe://anywhere.example/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_honours_spiffe_trust_domain_allowlist() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri", "spiffe://evil.example/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_id"], "alice");
+    assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
+}

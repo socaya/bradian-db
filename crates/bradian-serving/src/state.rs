@@ -113,6 +113,15 @@ pub struct ServerState {
     /// audit log; the allow-list makes that
     /// explicit.
     pub trusted_spiffe_trust_domain: RwLock<Option<String>>,
+    /// ADR 0421 — optional sibling SAN-URI
+    /// header for the nginx subject-DN path.
+    /// Independent of
+    /// `trusted_principal_header` so operators
+    /// can wire the DN + URI from two distinct
+    /// headers (nginx convention). `None`
+    /// preserves the pre-0421 behaviour (no URI
+    /// from the SubjectDnCn format).
+    pub trusted_san_uri_header: RwLock<Option<SanUriHeaderConfig>>,
 }
 
 /// ADR 0400 + 0402 — the configured trusted-
@@ -143,6 +152,21 @@ pub enum TrustedHeaderFormat {
     /// `CN=alice,O=acme,C=US` (no Hash/Subject
     /// wrappers). Extracts `CN=<value>` directly.
     SubjectDnCn,
+}
+
+/// ADR 0421 — optional sibling header name an
+/// nginx deployment can forward alongside the
+/// subject-DN header. nginx's `ssl-client-san-uri`
+/// variable (if the operator configures
+/// `proxy_set_header ssl-client-san-uri $ssl_client_san`)
+/// carries the SAN URI directly, giving SPIFFE
+/// parity with the Envoy XFCC `URI=` key. The
+/// value is treated the same way — subject to the
+/// ADR 0418 trust-domain allow-list when
+/// configured.
+#[derive(Clone, Debug)]
+pub struct SanUriHeaderConfig {
+    pub name: String,
 }
 
 impl std::fmt::Debug for ServerState {
@@ -203,6 +227,7 @@ impl ServerState {
             inflight_requests: parking_lot::Mutex::new(HashMap::new()),
             trusted_principal_header: RwLock::new(None),
             trusted_spiffe_trust_domain: RwLock::new(None),
+            trusted_san_uri_header: RwLock::new(None),
         })
     }
 
@@ -253,6 +278,21 @@ impl ServerState {
     /// `attach_*_header` pattern.
     pub fn attach_spiffe_trust_domain(&self, trust_domain: impl Into<String>) {
         *self.trusted_spiffe_trust_domain.write() = Some(trust_domain.into());
+    }
+
+    /// ADR 0421 — install the nginx-style
+    /// SAN-URI sibling header name. Paired with
+    /// `attach_subject_dn_header` the two
+    /// headers together give the same
+    /// cn + ou + uri attribution Envoy provides
+    /// in a single XFCC header. Standalone (no
+    /// subject-DN) is allowed but populates only
+    /// the URI, which isn't useful; operators
+    /// typically wire both.
+    pub fn attach_san_uri_header(&self, name: impl Into<String>) {
+        *self.trusted_san_uri_header.write() = Some(SanUriHeaderConfig {
+            name: name.into(),
+        });
     }
 
     /// ADR 0394 — install the memory-pressure harness

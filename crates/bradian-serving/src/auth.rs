@@ -56,9 +56,27 @@ pub async fn require_bootstrap_admin(
                         // from one extension type
                         // regardless of which format
                         // the operator attached.
+                        //
+                        // ADR 0421 — if a sibling
+                        // SAN-URI header is configured,
+                        // pick up the URI from THAT
+                        // header (nginx's two-header
+                        // convention for
+                        // ssl-client-s-dn +
+                        // ssl-client-san-uri).
                         match parse_subject_dn_full(raw) {
-                            Some(d) => (Some(d.cn.clone()),
-                                Some(XfccDetails { cn: d.cn, ou: d.ou, uri: None })),
+                            Some(d) => {
+                                let uri = state.trusted_san_uri_header.read()
+                                    .as_ref()
+                                    .and_then(|cfg|
+                                        HeaderName::try_from(cfg.name.as_str()).ok()
+                                            .and_then(|hn| request.headers().get(&hn).cloned()))
+                                    .and_then(|v| v.to_str().ok().map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string));
+                                (Some(d.cn.clone()),
+                                    Some(XfccDetails { cn: d.cn, ou: d.ou, uri }))
+                            }
                             None => (None, None),
                         }
                     }
