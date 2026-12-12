@@ -182,6 +182,11 @@ export const api = {
       /// listed values. Distinct from `ou_in`
       /// which matches only the FIRST OU.
       ou_any_in?: string;
+      /// ADR 0444 — cross-OU negation.
+      /// Excludes entries where ANY OU on the
+      /// cert is in the listed values.
+      /// Absent-OU entries pass.
+      ou_any_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -207,6 +212,7 @@ export const api = {
     if (filters.uri_eq_in) params.set('uri_eq_in', filters.uri_eq_in);
     if (filters.uri_not_eq_in) params.set('uri_not_eq_in', filters.uri_not_eq_in);
     if (filters.ou_any_in) params.set('ou_any_in', filters.ou_any_in);
+    if (filters.ou_any_not_in) params.set('ou_any_not_in', filters.ou_any_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

@@ -302,6 +302,15 @@ pub struct AuditTailParams {
     /// Honours `ou_case_insensitive` the same
     /// way as every other OU filter.
     pub ou_any_in: Option<String>,
+    /// ADR 0444 — cross-OU negation.
+    /// EXCLUDES entries where ANY OU in
+    /// `principal_ou_all` matches ANY
+    /// configured value. Entries with no
+    /// OUs are NOT excluded (absence-is-pass,
+    /// matching ADR 0432 / 0437 / 0439
+    /// negations). Honours
+    /// `ou_case_insensitive`.
+    pub ou_any_not_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -466,6 +475,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        ou_any_not_in: params.ou_any_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -531,6 +545,8 @@ struct AuditTailFilters {
     uri_not_eq_in: Option<Vec<String>>,
     /// ADR 0443 — pre-parsed cross-OU union set.
     ou_any_in:     Option<Vec<String>>,
+    /// ADR 0444 — pre-parsed cross-OU negation set.
+    ou_any_not_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -670,6 +686,14 @@ impl AuditTailFilters {
             let hit = entry.principal_ou_all.iter()
                 .any(|o| set.iter().any(|v| ou_eq(v.as_str(), o.as_str())));
             if !hit { return false; }
+        }
+        if let Some(set) = &self.ou_any_not_in {
+            // ADR 0444 — EXCLUDE if ANY OU on the
+            // cert matches ANY filter value.
+            // Absent-OU certs pass (absence-is-pass).
+            let hit = entry.principal_ou_all.iter()
+                .any(|o| set.iter().any(|v| ou_eq(v.as_str(), o.as_str())));
+            if hit { return false; }
         }
         true
     }

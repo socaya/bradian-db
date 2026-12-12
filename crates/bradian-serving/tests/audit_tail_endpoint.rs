@@ -1930,3 +1930,78 @@ async fn audit_tail_ou_any_in_honours_case_insensitive_flag() {
     assert_eq!(ts, vec![1],
         "FINANCE (upper) matches Finance in the OU set; got {ts:?}");
 }
+
+// ---------- ADR 0444: ou_any_not_in cross-OU negation ----------
+
+#[tokio::test]
+async fn audit_tail_ou_any_not_in_excludes_any_cert_touching_set() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou_all(1, "alice", &["analysts", "finance"]),
+        sample_entry_with_ou_all(2, "bob",   &["ops"]),
+        sample_entry_with_ou_all(3, "carol", &["remote", "finance"]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_not_in=finance")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "ou_any_not_in=finance drops alice + carol; leaves bob; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_any_not_in_preserves_absent_ou_entries() {
+    // Absence-is-pass matches ADR 0432 / 0437 /
+    // 0439 negations.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou_all(1, "alice", &["finance"]),
+        sample_entry_with_ou_all(2, "bob",   &[]),  // no OUs
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_not_in=finance")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "no-OU entry passes the negation; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_any_not_in_honours_case_insensitive_flag() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou_all(1, "alice", &["Finance"]),
+        sample_entry_with_ou_all(2, "bob",   &["ops"]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_not_in=FINANCE&ou_case_insensitive=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "case-insensitive negation drops alice (Finance); got {ts:?}");
+}
