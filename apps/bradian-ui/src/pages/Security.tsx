@@ -217,7 +217,31 @@ export function SecurityPage() {
                   <td className="mono" title={new Date(e.timestamp_ms).toISOString()}>
                     {formatTs(e.timestamp_ms)}
                   </td>
-                  <td>{e.principal_id}</td>
+                  <td>
+                    {e.principal_id}
+                    {/* ADR 0416 / 0417 — role hint from
+                        Subject DN OU, when the trusted-
+                        upstream header forwarded one. */}
+                    {e.principal_ou && (
+                      <span className="mono" style={{
+                        marginLeft: 'var(--sp-2)',
+                        color: 'var(--text-muted)',
+                        fontSize: 'var(--fs-11)',
+                      }}>OU={e.principal_ou}</span>
+                    )}
+                    {/* ADR 0416 / 0418 — SPIFFE workload
+                        identity, trust-domain-filtered. */}
+                    {e.principal_uri && (
+                      <div className="mono" style={{
+                        color: 'var(--text-muted)',
+                        fontSize: 'var(--fs-11)',
+                      }} title={e.principal_uri}>
+                        {e.principal_uri.length > 44
+                          ? `${e.principal_uri.slice(0, 44)}…`
+                          : e.principal_uri}
+                      </div>
+                    )}
+                  </td>
                   <td>
                     <Pill tone={toneForAction(e.action)}>{e.action}</Pill>
                   </td>

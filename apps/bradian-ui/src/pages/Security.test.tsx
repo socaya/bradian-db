@@ -80,6 +80,51 @@ describe('SecurityPage', () => {
     expect(screen.getByText(/3\.21 ms/)).toBeInTheDocument();
   });
 
+  it('renders OU and SPIFFE URI alongside principal when present (ADR 0419)', async () => {
+    const richTail = {
+      entries: [
+        {
+          timestamp_ms: 1735_000_000_000,
+          principal_id: 'alice',
+          action: 'execute_rows',
+          target: 't.public.items',
+          duration_us: 1234,
+          principal_ou: 'analysts',
+          principal_uri: 'spiffe://cluster.local/ns/db/sa/alice',
+        },
+      ],
+      parse_errors: 0,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/api/analytics/v1/audit/tail')) {
+          return new Response(JSON.stringify(richTail), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('{}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SecurityPage />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByText('execute_rows')).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/OU=analysts/)).toBeInTheDocument();
+    expect(
+      screen.getByText('spiffe://cluster.local/ns/db/sa/alice'),
+    ).toBeInTheDocument();
+  });
+
   it('keeps the Principals half under the preview banner', async () => {
     render(
       <QueryClientProvider client={queryClient}>

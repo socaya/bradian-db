@@ -191,6 +191,15 @@ export interface AuditEntry {
   cells_by_type?: Record<string, number>;
   deadline_ms?: number;
   cancel_cause?: string;
+  /// ADR 0416 / 0417 — Subject DN OU component
+  /// of the forwarded mTLS cert, when the
+  /// trusted-upstream header (XFCC or plain DN)
+  /// carried one.
+  principal_ou?: string;
+  /// ADR 0416 / 0418 — SPIFFE URI from the
+  /// Envoy XFCC `URI=` key, after optional
+  /// trust-domain allow-list filtering.
+  principal_uri?: string;
 }
 
 export interface AuditTailResponse {
