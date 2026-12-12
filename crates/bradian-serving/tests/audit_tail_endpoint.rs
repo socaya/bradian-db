@@ -1821,3 +1821,112 @@ async fn audit_tail_uri_not_eq_in_preserves_no_uri_entries() {
     assert_eq!(ts, vec![3],
         "bearer-only entry passes the union negation; got {ts:?}");
 }
+
+// ---------- ADR 0443: ou_any_in cross-OU union filter ----------
+
+fn sample_entry_with_ou_all(ts: i64, principal: &str, ou_all: &[&str]) -> AuditEntry {
+    let mut e = sample_entry_as(ts, "execute_rows", principal);
+    e.principal_ou = ou_all.first().map(|s| s.to_string());
+    e.principal_ou_all = ou_all.iter().map(|s| s.to_string()).collect();
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_ou_any_in_matches_any_cert_ou_in_the_set() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // alice: primary=analysts, also finance.
+        sample_entry_with_ou_all(1, "alice", &["analysts", "finance"]),
+        // bob: primary=ops; no finance. Not in the
+        // set, should be excluded.
+        sample_entry_with_ou_all(2, "bob", &["ops"]),
+        // carol: primary=remote, secondary=finance.
+        // `ou_in=finance` (primary-only) would MISS
+        // this entry; `ou_any_in=finance` catches it.
+        sample_entry_with_ou_all(3, "carol", &["remote", "finance"]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_in=finance")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "ou_any_in=finance matches alice (secondary) and carol (secondary); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_any_in_vs_ou_in_shows_the_scope_difference() {
+    // Comparative witness: same seed, ou_in only
+    // matches when the FIRST OU is in the set;
+    // ou_any_in matches when ANY OU on the cert
+    // is in the set.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // alice: primary=finance (first-OU hit).
+        sample_entry_with_ou_all(1, "alice", &["finance", "analysts"]),
+        // bob: primary=analysts, secondary=finance
+        // — ou_in=finance MISSES (primary not
+        // finance); ou_any_in=finance catches.
+        sample_entry_with_ou_all(2, "bob", &["analysts", "finance"]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // ou_in only sees alice.
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_in=finance")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts1: Vec<i64> = v1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, vec![1], "ou_in sees only alice (primary=finance); got {ts1:?}");
+    // ou_any_in sees both.
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_in=finance")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts2: Vec<i64> = v2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, vec![1, 2], "ou_any_in catches both; got {ts2:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_ou_any_in_honours_case_insensitive_flag() {
+    // ADR 0433's ou_case_insensitive flag applies
+    // to every OU filter — including the new
+    // cross-OU one.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_ou_all(1, "alice", &["Analysts", "Finance"]),
+        sample_entry_with_ou_all(2, "bob", &["ops"]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_any_in=FINANCE&ou_case_insensitive=true")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "FINANCE (upper) matches Finance in the OU set; got {ts:?}");
+}

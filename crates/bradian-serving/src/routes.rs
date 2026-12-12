@@ -292,6 +292,16 @@ pub struct AuditTailParams {
     /// excluded (absence-is-pass, matching
     /// ADR 0432 / 0437 negations).
     pub uri_not_eq_in: Option<String>,
+    /// ADR 0443 — comma-separated union of
+    /// OUs matched across the FULL
+    /// `principal_ou_all` set (ADR 0442).
+    /// Entry passes iff ANY OU on the cert
+    /// is in the configured set. Distinct
+    /// from `ou_in` which matches only
+    /// `principal_ou` (the first OU).
+    /// Honours `ou_case_insensitive` the same
+    /// way as every other OU filter.
+    pub ou_any_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -451,6 +461,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        ou_any_in: params.ou_any_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -514,6 +529,8 @@ struct AuditTailFilters {
     uri_eq_in:     Option<Vec<String>>,
     /// ADR 0439 — pre-parsed exact URI negation set.
     uri_not_eq_in: Option<Vec<String>>,
+    /// ADR 0443 — pre-parsed cross-OU union set.
+    ou_any_in:     Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -644,6 +661,15 @@ impl AuditTailFilters {
             if let Some(u) = entry.principal_uri.as_deref() {
                 if set.iter().any(|v| v.as_str() == u) { return false; }
             }
+        }
+        if let Some(set) = &self.ou_any_in {
+            // ADR 0443 — scan the full OU set (ADR
+            // 0442). Entry passes iff ANY OU on the
+            // cert matches ANY filter value.
+            // Honours ou_case_insensitive.
+            let hit = entry.principal_ou_all.iter()
+                .any(|o| set.iter().any(|v| ou_eq(v.as_str(), o.as_str())));
+            if !hit { return false; }
         }
         true
     }

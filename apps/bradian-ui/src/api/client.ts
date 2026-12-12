@@ -175,6 +175,13 @@ export const api = {
       /// listed identities; absent-URI entries
       /// pass (absence-is-pass).
       uri_not_eq_in?: string;
+      /// ADR 0443 — comma-separated union of
+      /// OUs matched across the FULL
+      /// `principal_ou_all` set. Entry passes
+      /// iff ANY OU on the cert is in the
+      /// listed values. Distinct from `ou_in`
+      /// which matches only the FIRST OU.
+      ou_any_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -199,6 +206,7 @@ export const api = {
     if (filters.uri_not_eq) params.set('uri_not_eq', filters.uri_not_eq);
     if (filters.uri_eq_in) params.set('uri_eq_in', filters.uri_eq_in);
     if (filters.uri_not_eq_in) params.set('uri_not_eq_in', filters.uri_not_eq_in);
+    if (filters.ou_any_in) params.set('ou_any_in', filters.ou_any_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
