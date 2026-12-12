@@ -212,6 +212,17 @@ pub struct AuditTailResponse {
     /// pagination must be restarted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    /// ADR 0408 — audit file size in bytes at
+    /// response time. Siblings `generation`:
+    /// `generation` catches rename-based rotation
+    /// (new inode), `file_size` catches in-place
+    /// truncation (same inode, shrunk length).
+    /// Clients comparing across responses detect
+    /// truncation when size SHRINKS and reset
+    /// pagination. `None` on platforms where the
+    /// metadata read failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
 }
 
 async fn audit_tail(
@@ -226,6 +237,7 @@ async fn audit_tail(
             oldest_ms: None, newest_ms: None, has_more: false,
             oldest_cursor: None, newest_cursor: None,
             generation: None,
+            file_size: None,
         }));
     };
     // ADR 0401 — parse opaque cursors before
@@ -383,6 +395,7 @@ fn tail_audit(
             oldest_ms: None, newest_ms: None, has_more: false,
             oldest_cursor: None, newest_cursor: None,
             generation: None,
+            file_size: None,
         });
     }
     let file = std::fs::File::open(path)?;
@@ -391,6 +404,13 @@ fn tail_audit(
     // pagination rotation. Unix-only via inode;
     // other platforms get `None`.
     let generation = read_generation(&file);
+    // ADR 0408 — file size as a truncation-
+    // detection signal. In-place truncate keeps
+    // the inode but shrinks `len`, so clients
+    // comparing `file_size` across responses
+    // detect truncate-in-place where `generation`
+    // alone misses it.
+    let file_size = file.metadata().ok().map(|m| m.len());
     let mut reader = BufReader::new(file);
     // ADR 0401 — track the byte offset at the start
     // of each line so `(timestamp_ms, offset)`
@@ -447,6 +467,7 @@ fn tail_audit(
         oldest_cursor,
         newest_cursor,
         generation,
+        file_size,
     })
 }
 

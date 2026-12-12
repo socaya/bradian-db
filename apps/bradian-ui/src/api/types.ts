@@ -219,4 +219,10 @@ export interface AuditTailResponse {
   /// across responses to detect mid-pagination
   /// rotation.
   generation?: number;
+  /// ADR 0408 — audit file size in bytes. Shrinks
+  /// on in-place truncation (where `generation`
+  /// doesn't change). Compare across responses:
+  /// if size decreased, the cursor's byte offset
+  /// is invalid — restart pagination.
+  file_size?: number;
 }

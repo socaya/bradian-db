@@ -875,3 +875,110 @@ async fn audit_tail_generation_changes_after_rotation_rename() {
              both were {gen1:?} (file rotation via rename + recreate)");
     }
 }
+
+// ---------- ADR 0408: truncation detection ----------
+
+#[tokio::test]
+async fn audit_tail_response_carries_file_size() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "execute_rows"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let size = v["file_size"].as_u64()
+        .expect("file_size must populate on a non-empty audit file");
+    assert!(size > 0, "two audit entries must produce non-zero file_size");
+}
+
+#[tokio::test]
+async fn audit_tail_file_size_shrinks_after_in_place_truncation() {
+    // The ADR 0405 `generation` (inode) DOESN'T
+    // change when a file is truncated in place —
+    // the inode persists. `file_size` is the
+    // missing signal: after `truncate(0)` the
+    // response reports a smaller size than before.
+    let state = make_state();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    {
+        let log = AuditLog::open(path.clone()).unwrap();
+        for ts in 1..=5 { log.record(&sample_entry(ts, "execute_rows")).unwrap(); }
+    }
+    std::mem::forget(dir);
+    state.attach_audit_log_path(path.clone());
+    let app = router(state);
+
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let size_before = v1["file_size"].as_u64().unwrap();
+    let gen_before = v1["generation"].as_u64();
+    assert!(size_before > 0);
+
+    // In-place truncate (same inode, zero length).
+    std::fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let size_after = v2["file_size"].as_u64().unwrap();
+    let gen_after = v2["generation"].as_u64();
+
+    assert_eq!(size_after, 0, "truncate() must take file_size to zero");
+    assert!(size_after < size_before,
+        "file_size must shrink on truncate; was {size_before}, now {size_after}");
+    // The generation (inode) stays the same —
+    // this is the correctness witness for why we
+    // need file_size as a sibling signal.
+    if cfg!(unix) {
+        assert_eq!(gen_before, gen_after,
+            "truncate-in-place keeps the inode; file_size is the signal");
+    }
+}
+
+#[tokio::test]
+async fn audit_tail_file_size_stable_across_pure_reads() {
+    // Two reads with no file mutation → identical
+    // file_size. Clients see a stable value, no
+    // spurious truncation detections.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[sample_entry(1, "execute_rows")]));
+    let app = router(state);
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v1["file_size"], v2["file_size"]);
+}
