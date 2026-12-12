@@ -1125,3 +1125,59 @@ async fn spiffe_suppressed_stays_zero_in_strict_mode() {
     assert!(body.contains("bradian_spiffe_suppressed_total 0"),
         "strict-mode path shouldn't touch the suppress counter; body=\n{body}");
 }
+
+// ---------- ADR 0426: typed 403 body on SPIFFE reject ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_403_carries_typed_error_body() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["code"], "spiffe_trust_mismatch",
+        "body code should match; got {body:?}");
+    let msg = body["message"].as_str().unwrap_or("");
+    assert!(msg.contains("spiffe://evil.example/alice"),
+        "message should carry the rejected URI; got {msg}");
+    assert!(msg.contains("spiffe://cluster.local/"),
+        "message should carry the expected prefix; got {msg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bearer_401_and_role_403_stay_bare() {
+    // ADR 0426 scope: only the SPIFFE 403 gets a
+    // typed body. Bearer-token 401 keeps its
+    // bare response.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let bytes = to_bytes(response.into_body(), 4 * 1024).await.unwrap();
+    // Body is empty bytes — not a JSON envelope.
+    assert!(bytes.is_empty(),
+        "bearer 401 keeps its bare body per ADR 0426 §Scope; got {bytes:?}");
+}

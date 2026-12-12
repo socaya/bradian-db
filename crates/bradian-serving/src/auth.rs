@@ -3,23 +3,23 @@
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use crate::state::{SharedState, TrustedHeaderFormat};
 
 pub async fn require_bootstrap_admin(
     State(state): State<SharedState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     let token = request.headers().get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|value| !value.is_empty());
     let mut principal = token
         .and_then(|value| state.api_tokens.resolve(value))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
     if !matches!(principal.role, bradian_security::Role::Administrator) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into_response());
     }
     // ADR 0400 + 0402 — trusted-upstream mTLS
     // principal override. When configured, read
@@ -140,7 +140,19 @@ pub async fn require_bootstrap_admin(
                                             principal_uri: None,
                                         });
                                     }
-                                    return Err(StatusCode::FORBIDDEN);
+                                    // ADR 0426 — typed JSON
+                                    // body alongside the
+                                    // 403 so dashboards can
+                                    // key on the code
+                                    // without parsing audit.
+                                    return Err(crate::error::ApiErrorResponse {
+                                        status: StatusCode::FORBIDDEN,
+                                        body: crate::error::ApiError::new(
+                                            "spiffe_trust_mismatch",
+                                            format!(
+                                                "forwarded URI {} did not match expected prefix spiffe://{}/",
+                                                uri, trust)),
+                                    }.into_response());
                                 }
                                 // ADR 0425 — fail-soft
                                 // suppression also bumps a
