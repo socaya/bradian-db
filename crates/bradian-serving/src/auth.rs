@@ -101,6 +101,39 @@ pub async fn require_bootstrap_admin(
                                 // default (false) drops
                                 // the URI and serves.
                                 if *state.reject_on_spiffe_mismatch.read() {
+                                    // ADR 0423 — preserve a
+                                    // server-side trace of
+                                    // the rejected request
+                                    // BEFORE returning 403,
+                                    // so operators can
+                                    // investigate / alert.
+                                    if let Some(log) = state.audit.read().clone() {
+                                        let now_ms = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as i64).unwrap_or(0);
+                                        let _ = log.record(&bradian_security::AuditEntry {
+                                            timestamp_ms: now_ms,
+                                            principal_id: d.cn.clone(),
+                                            action: "spiffe_rejected".into(),
+                                            target: "trust-domain".into(),
+                                            plan_fingerprint: None,
+                                            detail: Some(format!(
+                                                "attempted_uri={uri} expected_prefix=spiffe://{trust}/"
+                                            )),
+                                            duration_ms: None,
+                                            duration_us: None,
+                                            rows_returned: None,
+                                            affected_rows: None,
+                                            bytes_emitted: None,
+                                            bytes_by_type: None,
+                                            cells_by_type: None,
+                                            deadline_ms: None,
+                                            cancel_cause: Some("spiffe_mismatch".into()),
+                                            phase_engine_us: None,
+                                            principal_ou: d.ou.clone(),
+                                            principal_uri: None,
+                                        });
+                                    }
                                     return Err(StatusCode::FORBIDDEN);
                                 }
                                 d.uri = None;

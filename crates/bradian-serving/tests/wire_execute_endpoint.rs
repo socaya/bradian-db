@@ -939,3 +939,43 @@ async fn spiffe_default_mode_suppresses_mismatched_uri_without_403() {
     assert_eq!(e["principal_id"], "alice");
     assert!(e.get("principal_uri").is_none() || e["principal_uri"].is_null());
 }
+
+// ---------- ADR 0423: spiffe_rejected audit on strict 403 ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_strict_mode_writes_spiffe_rejected_audit_before_403() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice,OU=ops";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(
+                r#"{"sql":"SELECT 1"}"#.to_string(),
+            )).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "spiffe_rejected")
+        .unwrap_or_else(|| panic!(
+            "expected a spiffe_rejected audit entry; got actions {:?}",
+            entries.iter().map(|e| e["action"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()));
+    // Carries the attempted CN + OU + bad URI in
+    // detail so an SIEM can key on the attempt.
+    assert_eq!(e["principal_id"], "alice");
+    assert_eq!(e["principal_ou"], "ops");
+    assert_eq!(e["cancel_cause"], "spiffe_mismatch");
+    let detail = e["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("spiffe://evil.example/alice"),
+        "detail must preserve the rejected URI; got {detail}");
+    assert!(detail.contains("expected_prefix=spiffe://cluster.local/"),
+        "detail must show the expected prefix; got {detail}");
+}
