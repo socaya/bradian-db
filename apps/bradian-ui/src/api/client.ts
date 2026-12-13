@@ -203,6 +203,11 @@ export const api = {
       /// the cert starts with ANY listed
       /// prefix. Absent-SAN entries pass.
       uri_any_prefix_not_in?: string;
+      /// ADR 0451 — cross-SAN exact-match
+      /// negation. Excludes entries where
+      /// ANY SAN byte-equals ANY listed
+      /// value. Absent-SAN entries pass.
+      uri_any_eq_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -232,6 +237,7 @@ export const api = {
     if (filters.uri_any_prefix_in) params.set('uri_any_prefix_in', filters.uri_any_prefix_in);
     if (filters.uri_any_eq_in) params.set('uri_any_eq_in', filters.uri_any_eq_in);
     if (filters.uri_any_prefix_not_in) params.set('uri_any_prefix_not_in', filters.uri_any_prefix_not_in);
+    if (filters.uri_any_eq_not_in) params.set('uri_any_eq_not_in', filters.uri_any_eq_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

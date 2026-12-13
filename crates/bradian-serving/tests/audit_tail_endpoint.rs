@@ -2340,3 +2340,109 @@ async fn audit_tail_uri_any_prefix_not_in_vs_uri_prefix_not_in_shows_scope() {
     assert_eq!(ts2, Vec::<i64>::new(),
         "cross-SAN negation drops alice (evil secondary); got {ts2:?}");
 }
+
+// ---------- ADR 0451: uri_any_eq_not_in cross-SAN exact-match negation ----------
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_not_in_excludes_any_san_matching() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // alice: DNS primary, evil SPIFFE as
+        // secondary. Secondary matches → excluded.
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",
+            "spiffe://evil.example/sa/alice",
+        ]),
+        // bob: only cluster.local. Not in the
+        // exclusion set → kept.
+        sample_entry_with_sans(2, "bob", &[
+            "spiffe://cluster.local/sa/bob",
+        ]),
+        // carol: matches as primary. Excluded.
+        sample_entry_with_sans(3, "carol", &[
+            "spiffe://evil.example/sa/alice",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_not_in=spiffe%3A%2F%2Fevil.example%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "cross-SAN exact negation drops alice (secondary) and carol (primary); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_not_in_preserves_no_san_entries() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "spiffe://evil.example/sa/alice",
+        ]),
+        sample_entry_with_sans(2, "bob", &[]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_not_in=spiffe%3A%2F%2Fevil.example%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "no-SAN entry passes the cross-SAN exact negation; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_not_in_vs_uri_not_eq_in_shows_scope() {
+    // Comparative witness: primary-only negation
+    // keeps a cert with evil-SAN as secondary;
+    // cross-SAN negation drops it.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",                       // primary (benign)
+            "spiffe://evil.example/sa/alice",       // secondary (bad)
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // Primary-only: keeps alice.
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_not_eq_in=spiffe%3A%2F%2Fevil.example%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts1: Vec<i64> = v1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, vec![1],
+        "primary-only negation keeps alice (primary benign); got {ts1:?}");
+    // Cross-SAN: drops alice.
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_not_in=spiffe%3A%2F%2Fevil.example%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts2: Vec<i64> = v2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, Vec::<i64>::new(),
+        "cross-SAN exact negation drops alice (evil secondary); got {ts2:?}");
+}

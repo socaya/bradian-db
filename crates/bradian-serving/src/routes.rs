@@ -336,6 +336,13 @@ pub struct AuditTailParams {
     /// ADR 0432 / 0437 / 0439 / 0444
     /// negations).
     pub uri_any_prefix_not_in: Option<String>,
+    /// ADR 0451 — cross-SAN exact-match
+    /// negation. EXCLUDES entries where ANY
+    /// SAN byte-equals ANY configured value.
+    /// Entries with no SANs are NOT excluded
+    /// (absence-is-pass). Last piece of the
+    /// cross-SAN filter symmetry matrix.
+    pub uri_any_eq_not_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -520,6 +527,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_any_eq_not_in: params.uri_any_eq_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -593,6 +605,8 @@ struct AuditTailFilters {
     uri_any_eq_in:         Option<Vec<String>>,
     /// ADR 0450 — pre-parsed cross-SAN prefix negation set.
     uri_any_prefix_not_in: Option<Vec<String>>,
+    /// ADR 0451 — pre-parsed cross-SAN exact negation set.
+    uri_any_eq_not_in:     Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -767,6 +781,14 @@ impl AuditTailFilters {
             // (absence-is-pass).
             let hit = entry.principal_sans.iter()
                 .any(|san| prefixes.iter().any(|p| san.starts_with(p.as_str())));
+            if hit { return false; }
+        }
+        if let Some(set) = &self.uri_any_eq_not_in {
+            // ADR 0451 — EXCLUDE if ANY SAN on the
+            // cert byte-equals ANY configured
+            // value. Absent-SAN certs pass.
+            let hit = entry.principal_sans.iter()
+                .any(|san| set.iter().any(|v| v.as_str() == san.as_str()));
             if hit { return false; }
         }
         true
