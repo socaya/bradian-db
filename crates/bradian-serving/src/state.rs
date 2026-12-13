@@ -131,6 +131,20 @@ pub struct ServerState {
     /// URI. Default `false` preserves ADR 0418
     /// behaviour (suppress + serve).
     pub reject_on_spiffe_mismatch: RwLock<bool>,
+    /// ADR 0452 — opt-in flag making the
+    /// ADR 0418 trust-domain gate accept the
+    /// request if ANY SAN in
+    /// `principal_sans` (ADR 0447) matches
+    /// the trusted prefix, not just the
+    /// primary. Default `false` preserves
+    /// the primary-URI-only check. When
+    /// `true`, a cert whose primary SAN is
+    /// e.g. DNS but whose SECONDARY SAN is
+    /// a cluster.local SPIFFE ID passes the
+    /// gate. The 403 / suppress bookkeeping
+    /// (ADR 0422/0424/0425) still fires
+    /// when NO SAN matches.
+    pub spiffe_trust_match_any_san: RwLock<bool>,
     /// ADR 0424 — monotonic counter of SPIFFE
     /// trust-domain rejections (the ADR 0422 /
     /// 0423 strict-mode 403 path). Surfaces in
@@ -270,6 +284,7 @@ impl ServerState {
             trusted_spiffe_trust_domain: RwLock::new(None),
             trusted_san_uri_header: RwLock::new(None),
             reject_on_spiffe_mismatch: RwLock::new(false),
+            spiffe_trust_match_any_san: RwLock::new(false),
             spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_suppressed_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_total: std::sync::atomic::AtomicU64::new(0),
@@ -352,6 +367,18 @@ impl ServerState {
     /// configured.
     pub fn set_reject_on_spiffe_mismatch(&self, on: bool) {
         *self.reject_on_spiffe_mismatch.write() = on;
+    }
+
+    /// ADR 0452 — opt-in: when `true`, the
+    /// ADR 0418 trust-domain gate accepts a
+    /// request whose primary URI is NOT in
+    /// the trust zone as long as SOME SAN
+    /// in `principal_sans` is. Useful for
+    /// deployments where nginx forwards
+    /// DNS-first with the SPIFFE workload
+    /// identity carried as a secondary SAN.
+    pub fn set_spiffe_trust_match_any_san(&self, on: bool) {
+        *self.spiffe_trust_match_any_san.write() = on;
     }
 
     /// ADR 0394 — install the memory-pressure harness

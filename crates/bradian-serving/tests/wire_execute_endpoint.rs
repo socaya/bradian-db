@@ -1854,3 +1854,89 @@ async fn no_san_header_omits_principal_sans_from_json() {
     assert!(e.get("principal_sans").is_none(),
         "principal_sans absent when empty; got {e:?}");
 }
+
+// ---------- ADR 0452: trust-domain gate matching any SAN ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_trust_match_any_san_accepts_secondary_san_in_zone() {
+    // Primary SAN is a non-SPIFFE DNS; secondary
+    // is cluster.local SPIFFE. Default behaviour
+    // would reject or suppress. With the opt-in
+    // flag the request passes.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.set_spiffe_trust_match_any_san(true);
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            // DNS primary, SPIFFE secondary.
+            ("ssl-client-san-uri",
+             "DNS:alice.internal, URI:spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    assert_eq!(status, StatusCode::OK,
+        "ADR 0452: cert with secondary SPIFFE in trusted zone passes");
+    // Audit records the request (execute_rows),
+    // not a spiffe_rejected.
+    let entries = read_audit_lines(&audit_path);
+    assert!(entries.iter().any(|e| e["action"] == "execute_rows"),
+        "expected execute_rows audit entry");
+    assert!(!entries.iter().any(|e| e["action"] == "spiffe_rejected"),
+        "must not reject under ADR 0452 match-any-SAN");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_trust_match_any_san_default_off_still_rejects_secondary() {
+    // Backward-compat: with the opt-in flag OFF
+    // (the default), a DNS-primary / SPIFFE-
+    // secondary cert hits the usual strict-mode
+    // 403.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    // Default: set_spiffe_trust_match_any_san NOT called.
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "DNS:alice.internal, URI:spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN,
+        "default: DNS-primary still rejects; got {status:?}");
+    let entries = read_audit_lines(&audit_path);
+    assert!(entries.iter().any(|e| e["action"] == "spiffe_rejected"),
+        "default behaviour still fires spiffe_rejected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_trust_match_any_san_rejects_when_no_san_in_zone() {
+    // Opt-in flag ON but NEITHER SAN is in the
+    // trust zone → strict-mode 403 still fires.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.set_spiffe_trust_match_any_san(true);
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "DNS:alice.internal, URI:spiffe://evil.example/sa/alice"),
+        ],
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN,
+        "ADR 0452: no SAN in trusted zone → still 403; got {status:?}");
+}

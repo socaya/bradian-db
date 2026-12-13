@@ -167,7 +167,16 @@ pub async fn require_bootstrap_admin(
                     if let Some(trust) = state.trusted_spiffe_trust_domain.read().as_deref() {
                         if let Some(uri) = &d.uri {
                             let expected = format!("spiffe://{trust}/");
-                            if !uri.starts_with(&expected) {
+                            // ADR 0452 — when the opt-in
+                            // match-any-SAN flag is set, the
+                            // gate accepts the request if ANY
+                            // SAN in principal_sans (ADR 0447)
+                            // starts with the trusted prefix.
+                            // Default (false) preserves the
+                            // original primary-URI-only check.
+                            let any_sans_match = *state.spiffe_trust_match_any_san.read()
+                                && d.sans.iter().any(|s| s.starts_with(&expected));
+                            if !uri.starts_with(&expected) && !any_sans_match {
                                 // ADR 0422 — strict mode
                                 // rejects the request;
                                 // default (false) drops
