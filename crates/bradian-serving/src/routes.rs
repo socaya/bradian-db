@@ -311,6 +311,15 @@ pub struct AuditTailParams {
     /// negations). Honours
     /// `ou_case_insensitive`.
     pub ou_any_not_in: Option<String>,
+    /// ADR 0448 — comma-separated union of
+    /// URI prefixes matched across the FULL
+    /// `principal_sans` set (ADR 0447).
+    /// Entry passes iff ANY SAN on the cert
+    /// starts with ANY configured prefix.
+    /// Distinct from `uri_prefix_in` which
+    /// only matches `principal_uri` (the
+    /// first SAN).
+    pub uri_any_prefix_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -480,6 +489,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_any_prefix_in: params.uri_any_prefix_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -547,6 +561,8 @@ struct AuditTailFilters {
     ou_any_in:     Option<Vec<String>>,
     /// ADR 0444 — pre-parsed cross-OU negation set.
     ou_any_not_in: Option<Vec<String>>,
+    /// ADR 0448 — pre-parsed cross-SAN prefix set.
+    uri_any_prefix_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -694,6 +710,16 @@ impl AuditTailFilters {
             let hit = entry.principal_ou_all.iter()
                 .any(|o| set.iter().any(|v| ou_eq(v.as_str(), o.as_str())));
             if hit { return false; }
+        }
+        if let Some(prefixes) = &self.uri_any_prefix_in {
+            // ADR 0448 — scan the full SAN set (ADR
+            // 0447). Entry passes iff ANY SAN on
+            // the cert starts with ANY configured
+            // prefix. Absent-SAN certs fail
+            // (positive filter requires a hit).
+            let hit = entry.principal_sans.iter()
+                .any(|san| prefixes.iter().any(|p| san.starts_with(p.as_str())));
+            if !hit { return false; }
         }
         true
     }

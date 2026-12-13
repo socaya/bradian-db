@@ -2006,3 +2006,119 @@ async fn audit_tail_ou_any_not_in_honours_case_insensitive_flag() {
     assert_eq!(ts, vec![2],
         "case-insensitive negation drops alice (Finance); got {ts:?}");
 }
+
+// ---------- ADR 0448: uri_any_prefix_in cross-SAN prefix filter ----------
+
+fn sample_entry_with_sans(ts: i64, principal: &str, sans: &[&str]) -> AuditEntry {
+    let mut e = sample_entry_as(ts, "execute_rows", principal);
+    e.principal_uri = sans.first().map(|s| s.to_string());
+    e.principal_sans = sans.iter().map(|s| s.to_string()).collect();
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_prefix_in_matches_any_san_with_prefix() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // alice: primary is DNS, secondary is
+        // SPIFFE. uri_prefix_in=spiffe://... would
+        // MISS her; uri_any_prefix_in catches.
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+        // bob: only DNS. Should not match.
+        sample_entry_with_sans(2, "bob", &["bob.internal"]),
+        // carol: primary SPIFFE (also matches
+        // uri_prefix_in).
+        sample_entry_with_sans(3, "carol", &[
+            "spiffe://cluster.local/ns/db/sa/carol",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_prefix_in=spiffe%3A%2F%2Fcluster.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "any-SAN prefix catches alice (secondary) and carol (primary); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_prefix_in_vs_uri_prefix_in_shows_scope_difference() {
+    // Comparative witness: same seed; the
+    // primary-only filter misses secondary-SAN
+    // matches that the any-SAN filter catches.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+        sample_entry_with_sans(2, "bob", &[
+            "spiffe://cluster.local/ns/db/sa/bob",
+            "bob.internal",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // Primary-only: only bob matches.
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_prefix_in=spiffe%3A%2F%2Fcluster.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts1: Vec<i64> = v1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, vec![2], "primary-only misses alice (DNS primary); got {ts1:?}");
+    // Any-SAN: both match.
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_prefix_in=spiffe%3A%2F%2Fcluster.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts2: Vec<i64> = v2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, vec![1, 2], "any-SAN catches both; got {ts2:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_prefix_in_excludes_no_san_entries() {
+    // Positive filter: an entry with no SANs
+    // can't match. Absent-SAN fails.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+        sample_entry_with_sans(2, "bob", &[]),  // no SANs
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_prefix_in=spiffe%3A%2F%2Fcluster.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "no-SAN entry can't satisfy any-SAN prefix; got {ts:?}");
+}

@@ -187,6 +187,13 @@ export const api = {
       /// cert is in the listed values.
       /// Absent-OU entries pass.
       ou_any_not_in?: string;
+      /// ADR 0448 — cross-SAN prefix union.
+      /// Entry passes iff ANY SAN on the cert
+      /// starts with ANY configured prefix.
+      /// Distinct from `uri_prefix_in` (which
+      /// only inspects `principal_uri`, the
+      /// first SAN).
+      uri_any_prefix_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -213,6 +220,7 @@ export const api = {
     if (filters.uri_not_eq_in) params.set('uri_not_eq_in', filters.uri_not_eq_in);
     if (filters.ou_any_in) params.set('ou_any_in', filters.ou_any_in);
     if (filters.ou_any_not_in) params.set('ou_any_not_in', filters.ou_any_not_in);
+    if (filters.uri_any_prefix_in) params.set('uri_any_prefix_in', filters.uri_any_prefix_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
