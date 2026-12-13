@@ -198,6 +198,11 @@ export const api = {
       /// union. Entry passes iff ANY SAN on
       /// the cert byte-equals ANY listed value.
       uri_any_eq_in?: string;
+      /// ADR 0450 — cross-SAN prefix negation.
+      /// Excludes entries where ANY SAN on
+      /// the cert starts with ANY listed
+      /// prefix. Absent-SAN entries pass.
+      uri_any_prefix_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -226,6 +231,7 @@ export const api = {
     if (filters.ou_any_not_in) params.set('ou_any_not_in', filters.ou_any_not_in);
     if (filters.uri_any_prefix_in) params.set('uri_any_prefix_in', filters.uri_any_prefix_in);
     if (filters.uri_any_eq_in) params.set('uri_any_eq_in', filters.uri_any_eq_in);
+    if (filters.uri_any_prefix_not_in) params.set('uri_any_prefix_not_in', filters.uri_any_prefix_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

@@ -328,6 +328,14 @@ pub struct AuditTailParams {
     /// `uri_eq_in` which only matches the
     /// FIRST SAN (`principal_uri`).
     pub uri_any_eq_in: Option<String>,
+    /// ADR 0450 — cross-SAN prefix
+    /// negation. EXCLUDES entries where ANY
+    /// SAN starts with ANY configured
+    /// prefix. Entries with no SANs are NOT
+    /// excluded (absence-is-pass, matching
+    /// ADR 0432 / 0437 / 0439 / 0444
+    /// negations).
+    pub uri_any_prefix_not_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -507,6 +515,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_any_prefix_not_in: params.uri_any_prefix_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -577,7 +590,9 @@ struct AuditTailFilters {
     /// ADR 0448 — pre-parsed cross-SAN prefix set.
     uri_any_prefix_in: Option<Vec<String>>,
     /// ADR 0449 — pre-parsed cross-SAN exact set.
-    uri_any_eq_in:     Option<Vec<String>>,
+    uri_any_eq_in:         Option<Vec<String>>,
+    /// ADR 0450 — pre-parsed cross-SAN prefix negation set.
+    uri_any_prefix_not_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -744,6 +759,15 @@ impl AuditTailFilters {
             let hit = entry.principal_sans.iter()
                 .any(|san| set.iter().any(|v| v.as_str() == san.as_str()));
             if !hit { return false; }
+        }
+        if let Some(prefixes) = &self.uri_any_prefix_not_in {
+            // ADR 0450 — EXCLUDE if ANY SAN on the
+            // cert matches ANY configured prefix.
+            // Absent-SAN certs pass
+            // (absence-is-pass).
+            let hit = entry.principal_sans.iter()
+                .any(|san| prefixes.iter().any(|p| san.starts_with(p.as_str())));
+            if hit { return false; }
         }
         true
     }
