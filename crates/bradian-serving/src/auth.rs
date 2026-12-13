@@ -127,7 +127,20 @@ pub async fn require_bootstrap_admin(
                                     .and_then(|v| v.to_str().ok().map(|s| s.to_string()))
                                     .and_then(|raw| {
                                         raw.split(',')
-                                            .map(|p| p.trim().to_string())
+                                            // ADR 0446 — strip
+                                            // nginx's
+                                            // $ssl_client_san
+                                            // type prefix
+                                            // ("URI:", "DNS:",
+                                            // etc) so audit
+                                            // principal_uri
+                                            // and the ADR 0418
+                                            // trust-domain gate
+                                            // see the bare
+                                            // workload
+                                            // identity, not
+                                            // "URI:spiffe://..."
+                                            .map(|p| strip_san_type_prefix(p.trim()).to_string())
                                             .find(|s| !s.is_empty())
                                     });
                                 (Some(d.cn.clone()),
@@ -557,6 +570,46 @@ fn unescape_dn_value(s: &str) -> String {
 /// ignoring occurrences inside `"..."` quoted
 /// substrings. Backslash-escape inside a quoted
 /// string is honoured so `"a\"b"` is one chunk.
+/// ADR 0446 — strip nginx's `$ssl_client_san`
+/// type-prefix convention so downstream code
+/// sees the bare workload identity.
+///
+/// nginx typically emits:
+///
+/// ```text
+/// URI:spiffe://cluster.local/ns/db/sa/alice
+/// DNS:alice.internal
+/// email:alice@acme
+/// IP:10.0.0.1
+/// ```
+///
+/// Returns the slice AFTER the first `:`
+/// when the leading segment is one of the
+/// known SAN-type prefixes
+/// (ASCII-case-insensitive). Any other
+/// value — including ones with no prefix,
+/// or `spiffe://...` (which contains `:`
+/// but not a type prefix) — is returned
+/// verbatim.
+///
+/// Whitespace AFTER the stripped prefix is
+/// also trimmed so `"URI: spiffe://x"`
+/// yields `"spiffe://x"`.
+pub(crate) fn strip_san_type_prefix(s: &str) -> &str {
+    // Only strip well-known SAN type tokens.
+    // "spiffe://..." must NOT be treated as a
+    // type prefix even though its leading
+    // segment ends in a colon.
+    for prefix in ["URI:", "DNS:", "email:", "IP:"] {
+        if s.len() >= prefix.len()
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return s[prefix.len()..].trim_start();
+        }
+    }
+    s
+}
+
 /// ADR 0427 — clamp a caller-supplied URI
 /// before embedding it in an error message.
 /// Headers can be up to ~8 KiB in practice;
@@ -760,6 +813,64 @@ mod tests {
     fn truncate_uri_passes_short_values_verbatim() {
         let got = truncate_uri_for_error("spiffe://cluster.local/ns/x/sa/y");
         assert_eq!(got, "spiffe://cluster.local/ns/x/sa/y");
+    }
+
+    // ---------- ADR 0446: SAN type-prefix stripping ----------
+
+    #[test]
+    fn strip_san_type_prefix_handles_known_prefixes() {
+        assert_eq!(strip_san_type_prefix("URI:spiffe://cluster.local/x"),
+            "spiffe://cluster.local/x");
+        assert_eq!(strip_san_type_prefix("DNS:alice.internal"),
+            "alice.internal");
+        assert_eq!(strip_san_type_prefix("email:alice@acme"),
+            "alice@acme");
+        assert_eq!(strip_san_type_prefix("IP:10.0.0.1"),
+            "10.0.0.1");
+    }
+
+    #[test]
+    fn strip_san_type_prefix_is_case_insensitive_on_prefix() {
+        // Real nginx emits "URI:" but some proxies
+        // lowercase or mixed-case; be tolerant.
+        assert_eq!(strip_san_type_prefix("uri:spiffe://x"),
+            "spiffe://x");
+        assert_eq!(strip_san_type_prefix("Uri:spiffe://x"),
+            "spiffe://x");
+    }
+
+    #[test]
+    fn strip_san_type_prefix_leaves_bare_values_verbatim() {
+        // Backward compat: existing deployments
+        // whose proxy strips the type prefix
+        // themselves still work.
+        assert_eq!(strip_san_type_prefix("spiffe://cluster.local/x"),
+            "spiffe://cluster.local/x");
+        assert_eq!(strip_san_type_prefix("alice.internal"),
+            "alice.internal");
+    }
+
+    #[test]
+    fn strip_san_type_prefix_does_not_eat_spiffe_scheme_colon() {
+        // Critical: "spiffe://..." has a colon in
+        // its leading segment but is NOT a SAN
+        // type-tag. Must be left alone.
+        let got = strip_san_type_prefix("spiffe://cluster.local/ns/db/sa/alice");
+        assert_eq!(got, "spiffe://cluster.local/ns/db/sa/alice");
+    }
+
+    #[test]
+    fn strip_san_type_prefix_trims_whitespace_after_tag() {
+        assert_eq!(strip_san_type_prefix("URI:  spiffe://x"), "spiffe://x");
+    }
+
+    #[test]
+    fn strip_san_type_prefix_unknown_type_passes_through() {
+        // Unknown "FOO:" is NOT a known SAN type;
+        // leave it. Prevents accidental mangling
+        // of values with a colon-containing
+        // leading segment.
+        assert_eq!(strip_san_type_prefix("FOO:bar"), "FOO:bar");
     }
 
     #[test]

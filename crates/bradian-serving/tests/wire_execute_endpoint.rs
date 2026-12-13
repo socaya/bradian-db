@@ -1701,3 +1701,77 @@ async fn non_spiffe_errors_do_not_leak_uri_hash_field() {
     assert!(v.get("uri_hash").is_none(),
         "non-SPIFFE 401 must not carry uri_hash; got {v:?}");
 }
+
+// ---------- ADR 0446: SAN type-prefix stripping on nginx path ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_strips_uri_type_prefix_before_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            // nginx's native $ssl_client_san
+            // format carries the type prefix.
+            ("ssl-client-san-uri",
+             "URI:spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    // Audit should carry the bare workload
+    // identity, not "URI:spiffe://..."
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
+        "ADR 0446 strips the URI: prefix; got {e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_multi_value_picks_first_after_stripping_prefixes() {
+    // ADR 0435 multi-value + ADR 0446 stripping
+    // composed: pick the first non-empty entry
+    // AFTER stripping the type prefix. A proxy
+    // forwarding
+    // "DNS:alice.internal, URI:spiffe://..."
+    // picks the DNS entry (first), stripped.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "DNS:alice.internal, URI:spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "alice.internal",
+        "first non-empty entry after stripping; got {e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_san_uri_bare_value_still_works_as_before() {
+    // Backward-compat: proxies whose
+    // configuration already strips the type
+    // prefix continue to work byte-for-byte.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+}
