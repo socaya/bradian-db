@@ -119,36 +119,34 @@ pub async fn require_bootstrap_admin(
                                 // `$ssl_client_san`) the
                                 // first is the primary
                                 // identity.
-                                let uri = state.trusted_san_uri_header.read()
+                                let sans: Vec<String> = state.trusted_san_uri_header.read()
                                     .as_ref()
                                     .and_then(|cfg|
                                         HeaderName::try_from(cfg.name.as_str()).ok()
                                             .and_then(|hn| request.headers().get(&hn).cloned()))
                                     .and_then(|v| v.to_str().ok().map(|s| s.to_string()))
-                                    .and_then(|raw| {
+                                    .map(|raw| {
+                                        // ADR 0446 — strip
+                                        // nginx's type tag per
+                                        // entry; ADR 0447 —
+                                        // collect ALL non-empty
+                                        // entries so audit can
+                                        // surface the full SAN
+                                        // set.
                                         raw.split(',')
-                                            // ADR 0446 — strip
-                                            // nginx's
-                                            // $ssl_client_san
-                                            // type prefix
-                                            // ("URI:", "DNS:",
-                                            // etc) so audit
-                                            // principal_uri
-                                            // and the ADR 0418
-                                            // trust-domain gate
-                                            // see the bare
-                                            // workload
-                                            // identity, not
-                                            // "URI:spiffe://..."
                                             .map(|p| strip_san_type_prefix(p.trim()).to_string())
-                                            .find(|s| !s.is_empty())
-                                    });
+                                            .filter(|s| !s.is_empty())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let uri = sans.first().cloned();
                                 (Some(d.cn.clone()),
                                     Some(XfccDetails {
                                         cn: d.cn,
                                         ou: d.ou,
                                         ou_all: d.ou_all,
                                         uri,
+                                        sans,
                                     }))
                             }
                             None => (None, None),
@@ -213,6 +211,7 @@ pub async fn require_bootstrap_admin(
                                             principal_ou: d.ou.clone(),
                                             principal_ou_all: d.ou_all.clone(),
                                             principal_uri: None,
+                                            principal_sans: Vec::new(),
                                         });
                                     }
                                     // ADR 0426 — typed JSON
@@ -283,6 +282,7 @@ pub async fn require_bootstrap_admin(
                                         principal_ou: d.ou.clone(),
                                         principal_ou_all: d.ou_all.clone(),
                                         principal_uri: None,
+                                        principal_sans: Vec::new(),
                                     });
                                 }
                                 d.uri = None;
@@ -389,6 +389,14 @@ pub(crate) struct XfccDetails {
     /// set. Empty when the Subject had none.
     pub(crate) ou_all: Vec<String>,
     pub(crate) uri: Option<String>,
+    /// ADR 0447 — every stripped SAN entry
+    /// from the nginx sibling header, in
+    /// header order. `uri` above is the
+    /// FIRST entry (backward-compat).
+    /// Empty on the XFCC path (URI= is
+    /// single by spec) and when no SAN
+    /// header is configured.
+    pub(crate) sans: Vec<String>,
 }
 
 pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
@@ -428,7 +436,14 @@ pub(crate) fn parse_xfcc_full(raw: &str) -> Option<XfccDetails> {
     }
     cn.map(|cn| {
         let ou = ou_all.first().cloned();
-        XfccDetails { cn, ou, ou_all, uri }
+        // ADR 0447 — XFCC URI= is single by
+        // spec; sans stays empty here. When
+        // the uri is present we mirror it as
+        // a one-element sans list so a single
+        // audit field reflects the full set
+        // regardless of header style.
+        let sans = uri.iter().cloned().collect();
+        XfccDetails { cn, ou, ou_all, uri, sans }
     })
 }
 

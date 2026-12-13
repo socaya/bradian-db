@@ -2040,6 +2040,7 @@ impl WireServer {
                 principal_ou: None,
                 principal_ou_all: Vec::new(),
                 principal_uri: None,
+                principal_sans: Vec::new(),
             };
             // Audit write failures are logged, not
             // propagated: losing the connection because the

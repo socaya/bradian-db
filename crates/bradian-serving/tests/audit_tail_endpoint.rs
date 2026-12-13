@@ -60,6 +60,7 @@ fn sample_entry_as(ts: i64, action: &str, principal: &str) -> AuditEntry {
         principal_ou: None,
         principal_ou_all: Vec::new(),
         principal_uri: None,
+        principal_sans: Vec::new(),
     }
 }
 

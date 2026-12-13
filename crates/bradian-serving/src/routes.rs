@@ -1030,9 +1030,9 @@ async fn wire_execute(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
-    let (principal_ou_at, principal_ou_all_at, principal_uri_at) = match &xfcc {
-        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone()),
-        None => (None, Vec::new(), None),
+    let (principal_ou_at, principal_ou_all_at, principal_uri_at, principal_sans_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone(), d.sans.clone()),
+        None => (None, Vec::new(), None, Vec::new()),
     };
     let target = audit_target_of(&sql);
 
@@ -1090,6 +1090,7 @@ async fn wire_execute(
                                 principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                                 principal_uri: principal_uri_at.clone(),
+                                principal_sans: principal_sans_at.clone(),
                             });
                         }
                         return Ok(Json(WireExecuteResponse::ErrorMsg {
@@ -1124,6 +1125,7 @@ async fn wire_execute(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
             WireExecuteResponse::RowSet {
@@ -1156,6 +1158,7 @@ async fn wire_execute(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
             WireExecuteResponse::Command {
@@ -1191,6 +1194,7 @@ async fn wire_execute(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
             WireExecuteResponse::ErrorMsg {
@@ -1346,9 +1350,9 @@ async fn wire_stream(
     }
     let cancel_cause_value = cancel_cause.lock().clone();
     let principal_id = principal.id.clone();
-    let (principal_ou_at, principal_ou_all_at, principal_uri_at) = match &xfcc {
-        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone()),
-        None => (None, Vec::new(), None),
+    let (principal_ou_at, principal_ou_all_at, principal_uri_at, principal_sans_at) = match &xfcc {
+        Some(axum::Extension(d)) => (d.ou.clone(), d.ou_all.clone(), d.uri.clone(), d.sans.clone()),
+        None => (None, Vec::new(), None, Vec::new()),
     };
     let target = audit_target_of(&sql);
 
@@ -1409,6 +1413,7 @@ async fn wire_stream(
                             principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                             principal_uri: principal_uri_at.clone(),
+                            principal_sans: principal_sans_at.clone(),
                         });
                     }
                     push(&mut body, WireStreamFrame::Error {
@@ -1457,6 +1462,7 @@ async fn wire_stream(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
         }
@@ -1486,6 +1492,7 @@ async fn wire_stream(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
         }
@@ -1513,6 +1520,7 @@ async fn wire_stream(
                     principal_ou: principal_ou_at.clone(),
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
+                    principal_sans: principal_sans_at.clone(),
                 });
             }
             push(&mut body, WireStreamFrame::Error {

@@ -1775,3 +1775,82 @@ async fn nginx_san_uri_bare_value_still_works_as_before() {
     let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
     assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
 }
+
+// ---------- ADR 0447: principal_sans full SAN set in audit ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nginx_multi_san_populates_principal_sans_in_audit() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "URI:spiffe://cluster.local/ns/db/sa/alice, DNS:alice.internal, email:alice@acme"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    // Backward-compat: principal_uri still
+    // holds the FIRST stripped SAN.
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+    // ADR 0447: principal_sans carries the full
+    // stripped list in header order.
+    let arr = e["principal_sans"].as_array()
+        .expect("principal_sans must be present on multi-SAN");
+    let got: Vec<String> = arr.iter()
+        .map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, vec![
+        "spiffe://cluster.local/ns/db/sa/alice",
+        "alice.internal",
+        "alice@acme",
+    ]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xfcc_single_uri_normalises_principal_sans_to_one_element() {
+    // XFCC URI= is single by spec. ADR 0447
+    // normalises it into a one-element
+    // principal_sans vec so operators have a
+    // uniform cross-header-path handle on
+    // "every SAN on the cert."
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/ns/db/sa/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice");
+    let arr = e["principal_sans"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0], "spiffe://cluster.local/ns/db/sa/alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_san_header_omits_principal_sans_from_json() {
+    // Zero-SAN cert: new field is absent from
+    // the JSONL (serde Vec::is_empty skip
+    // witness), preserving byte-for-byte compat
+    // for pre-0447 readers.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=alice""#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert!(e.get("principal_uri").is_none(),
+        "no URI on cert; got {e:?}");
+    assert!(e.get("principal_sans").is_none(),
+        "principal_sans absent when empty; got {e:?}");
+}

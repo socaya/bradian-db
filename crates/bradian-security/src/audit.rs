@@ -179,6 +179,21 @@ pub struct AuditEntry {
     /// Absent when no URI was present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal_uri: Option<String>,
+    /// ADR 0447 — every SAN URI extracted from
+    /// the nginx-sibling `ssl-client-san-uri`
+    /// header, in header order, after ADR 0446
+    /// type-prefix stripping. `principal_uri`
+    /// above still holds the FIRST entry
+    /// (backward-compat). Mirrors
+    /// `principal_ou_all` (ADR 0442): empty-vec
+    /// serialization is skipped so pre-0447
+    /// JSONL readers see no new field until a
+    /// multi-SAN cert shows up. The XFCC path
+    /// (ADR 0416) normalises to a one-element
+    /// vec when a URI= is present so this
+    /// field is the uniform cross-path handle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principal_sans: Vec<String>,
     /// ADR 0398 — microseconds the handler spent
     /// INSIDE `SqlEngine::execute_with_control`
     /// (parse + plan + scan + emit, lumped since
@@ -256,6 +271,7 @@ mod tests {
             principal_ou: None,
             principal_ou_all: Vec::new(),
             principal_uri: None,
+            principal_sans: Vec::new(),
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -290,6 +306,7 @@ mod tests {
             principal_ou: None,
             principal_ou_all: Vec::new(),
             principal_uri: None,
+            principal_sans: Vec::new(),
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -310,6 +327,7 @@ mod tests {
             principal_ou: None,
             principal_ou_all: Vec::new(),
             principal_uri: None,
+            principal_sans: Vec::new(),
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -354,6 +372,7 @@ mod tests {
             principal_ou: None,
             principal_ou_all: Vec::new(),
             principal_uri: None,
+            principal_sans: Vec::new(),
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -374,6 +393,7 @@ mod tests {
             principal_ou: None,
             principal_ou_all: Vec::new(),
             principal_uri: None,
+            principal_sans: Vec::new(),
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
