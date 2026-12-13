@@ -10,6 +10,15 @@ use serde::Serialize;
 pub struct ApiError {
     pub code: &'static str,
     pub message: String,
+    /// ADR 0445 — BLAKE3-16-hex digest of the
+    /// rejected URI on SPIFFE 403 responses. Lets
+    /// operators cross-reference the error body
+    /// with audit entries by hashing the audited
+    /// URI, without the response having to carry
+    /// the raw (potentially attacker-controlled)
+    /// value. Absent on every other error path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_hash: Option<String>,
 }
 
 impl ApiError {
@@ -17,7 +26,23 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
+            uri_hash: None,
         }
+    }
+
+    /// ADR 0445 — chain a BLAKE3-hex short digest
+    /// of the rejected URI. Call with the raw
+    /// (un-truncated) URI so operators hashing the
+    /// audited value get the same digest.
+    pub fn with_uri_hash(mut self, uri: &str) -> Self {
+        let h = blake3::hash(uri.as_bytes());
+        let hex = h.to_hex();
+        // 16 hex chars = 64 bits of digest.
+        // Collision-resistant enough for operator-
+        // scale correlation without bloating the
+        // response body.
+        self.uri_hash = Some(format!("blake3:{}", &hex[..16]));
+        self
     }
 }
 

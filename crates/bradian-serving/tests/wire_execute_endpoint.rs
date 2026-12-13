@@ -1605,3 +1605,99 @@ async fn xfcc_no_ou_omits_principal_ou_all_from_json() {
     assert!(e.get("principal_ou_all").is_none(),
         "principal_ou_all absent when empty; got {e:?}");
 }
+
+// ---------- ADR 0445: BLAKE3-hashed URI in SPIFFE 403 body ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_403_body_carries_blake3_hash_of_rejected_uri() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let uri = "spiffe://evil.example/ns/x/sa/attacker";
+    let hdr = format!(r#"Hash=aa;Subject="CN=alice";URI={uri}"#);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert", hdr)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // ADR 0445: new field with the blake3 digest
+    // of the raw URI.
+    let hash = v["uri_hash"].as_str().expect("uri_hash present on SPIFFE 403");
+    assert!(hash.starts_with("blake3:"),
+        "digest format is blake3:<hex>; got {hash:?}");
+    assert_eq!(hash.len(), "blake3:".len() + 16,
+        "16 hex chars = 64 bits; got {hash:?}");
+    // Determinism: hash should match an
+    // independent compute of blake3(uri).
+    let expected_hex = blake3::hash(uri.as_bytes()).to_hex();
+    let expected_short = format!("blake3:{}", &expected_hex[..16]);
+    assert_eq!(hash, expected_short,
+        "hash is deterministic blake3 of the exact raw URI");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_403_body_hash_is_constant_regardless_of_length_cap() {
+    // ADR 0427 caps the message URI at 200 chars;
+    // ADR 0445 hashes the RAW URI so operators
+    // get a stable digest even when the message
+    // was truncated.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let long_uri = format!("spiffe://evil.example/{}", "x".repeat(500));
+    let hdr = format!(r#"Hash=aa;Subject="CN=alice";URI={long_uri}"#);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert", hdr)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let hash = v["uri_hash"].as_str().unwrap();
+    let expected_hex = blake3::hash(long_uri.as_bytes()).to_hex();
+    assert_eq!(hash, format!("blake3:{}", &expected_hex[..16]),
+        "hash is of the FULL URI, not the truncated message");
+    let message = v["message"].as_str().unwrap();
+    assert!(message.contains("…") || message.len() < long_uri.len(),
+        "message was still length-capped (ADR 0427); got len={}", message.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_spiffe_errors_do_not_leak_uri_hash_field() {
+    // Backward-compat: every non-SPIFFE error
+    // path should still omit the ADR 0445 field
+    // entirely (serde skip witness).
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    // Missing bearer → 401 path (ADR 0440).
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert!(v.get("uri_hash").is_none(),
+        "non-SPIFFE 401 must not carry uri_hash; got {v:?}");
+}

@@ -212,12 +212,22 @@ pub async fn require_bootstrap_admin(
                                     // balloon the error
                                     // body.
                                     let safe_uri = truncate_uri_for_error(uri);
+                                    // ADR 0445 — hash the RAW
+                                    // (un-truncated) URI so
+                                    // operators hashing the
+                                    // audited value get the
+                                    // same digest. The length-
+                                    // capped message stays as-
+                                    // is; the hash is a
+                                    // separate field that
+                                    // never balloons.
                                     return Err(crate::error::ApiErrorResponse {
                                         status: StatusCode::FORBIDDEN,
                                         body: crate::error::ApiError::new(
                                             "spiffe_trust_mismatch",
                                             format!(
-                                                "forwarded URI {safe_uri} did not match expected prefix spiffe://{trust}/")),
+                                                "forwarded URI {safe_uri} did not match expected prefix spiffe://{trust}/"))
+                                            .with_uri_hash(uri),
                                     }.into_response());
                                 }
                                 // ADR 0425 — fail-soft
