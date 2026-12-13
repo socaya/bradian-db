@@ -320,6 +320,14 @@ pub struct AuditTailParams {
     /// only matches `principal_uri` (the
     /// first SAN).
     pub uri_any_prefix_in: Option<String>,
+    /// ADR 0449 — comma-separated union of
+    /// exact URIs matched across the FULL
+    /// `principal_sans` set. Entry passes
+    /// iff ANY SAN byte-exactly equals ANY
+    /// configured value. Symmetric with
+    /// `uri_eq_in` which only matches the
+    /// FIRST SAN (`principal_uri`).
+    pub uri_any_eq_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -494,6 +502,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        uri_any_eq_in: params.uri_any_eq_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -563,6 +576,8 @@ struct AuditTailFilters {
     ou_any_not_in: Option<Vec<String>>,
     /// ADR 0448 — pre-parsed cross-SAN prefix set.
     uri_any_prefix_in: Option<Vec<String>>,
+    /// ADR 0449 — pre-parsed cross-SAN exact set.
+    uri_any_eq_in:     Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -719,6 +734,15 @@ impl AuditTailFilters {
             // (positive filter requires a hit).
             let hit = entry.principal_sans.iter()
                 .any(|san| prefixes.iter().any(|p| san.starts_with(p.as_str())));
+            if !hit { return false; }
+        }
+        if let Some(set) = &self.uri_any_eq_in {
+            // ADR 0449 — scan the full SAN set for
+            // byte-exact membership. URIs are
+            // case-sensitive per RFC 3986.
+            // Absent-SAN certs fail.
+            let hit = entry.principal_sans.iter()
+                .any(|san| set.iter().any(|v| v.as_str() == san.as_str()));
             if !hit { return false; }
         }
         true

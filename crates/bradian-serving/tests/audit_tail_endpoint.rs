@@ -2122,3 +2122,109 @@ async fn audit_tail_uri_any_prefix_in_excludes_no_san_entries() {
     assert_eq!(ts, vec![1],
         "no-SAN entry can't satisfy any-SAN prefix; got {ts:?}");
 }
+
+// ---------- ADR 0449: uri_any_eq_in cross-SAN exact-match union ----------
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_in_matches_any_listed_san() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // alice: DNS primary, SPIFFE secondary.
+        // uri_eq_in=/alice (primary-only) MISSES;
+        // uri_any_eq_in catches.
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+        // bob: neither SAN in the set.
+        sample_entry_with_sans(2, "bob", &[
+            "bob.internal",
+            "spiffe://cluster.local/ns/db/sa/bob",
+        ]),
+        // carol: primary matches.
+        sample_entry_with_sans(3, "carol", &[
+            "spiffe://cluster.local/ns/db/sa/carol",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_in=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice%2Cspiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Fcarol")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "any-SAN exact catches alice (secondary) and carol (primary); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_in_vs_uri_eq_in_shows_scope_difference() {
+    // Comparative witness: primary-only misses
+    // a secondary-SAN match the any-SAN filter
+    // catches.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "alice.internal",
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // Primary-only: misses alice.
+    let r1 = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_eq_in=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts1: Vec<i64> = v1["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts1, Vec::<i64>::new(),
+        "primary-only can't match alice's secondary; got {ts1:?}");
+    // Any-SAN: catches alice.
+    let r2 = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_in=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts2: Vec<i64> = v2["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts2, vec![1], "any-SAN catches alice's secondary SPIFFE; got {ts2:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_uri_any_eq_in_excludes_no_san_entries() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_sans(1, "alice", &[
+            "spiffe://cluster.local/ns/db/sa/alice",
+        ]),
+        sample_entry_with_sans(2, "bob", &[]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&uri_any_eq_in=spiffe%3A%2F%2Fcluster.local%2Fns%2Fdb%2Fsa%2Falice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "no-SAN entry can't satisfy any-SAN exact; got {ts:?}");
+}

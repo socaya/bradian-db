@@ -194,6 +194,10 @@ export const api = {
       /// only inspects `principal_uri`, the
       /// first SAN).
       uri_any_prefix_in?: string;
+      /// ADR 0449 — cross-SAN exact-match
+      /// union. Entry passes iff ANY SAN on
+      /// the cert byte-equals ANY listed value.
+      uri_any_eq_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -221,6 +225,7 @@ export const api = {
     if (filters.ou_any_in) params.set('ou_any_in', filters.ou_any_in);
     if (filters.ou_any_not_in) params.set('ou_any_not_in', filters.ou_any_not_in);
     if (filters.uri_any_prefix_in) params.set('uri_any_prefix_in', filters.uri_any_prefix_in);
+    if (filters.uri_any_eq_in) params.set('uri_any_eq_in', filters.uri_any_eq_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
