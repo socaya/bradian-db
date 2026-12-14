@@ -2036,3 +2036,70 @@ async fn spiffe_match_any_san_off_does_not_rewrite_principal_uri() {
     assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
         "flag-off + SPIFFE-primary: principal_uri unchanged; got {e:?}");
 }
+
+// ---------- ADR 0454: multi-trust-domain federation ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_trust_domain_accepts_workload_in_secondary_zone() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=bob";URI=spiffe://cluster-b.local/ns/x/sa/bob"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    assert!(entries.iter().any(|e| e["action"] == "execute_rows"),
+        "cluster-b.local is a federated trust zone → request passes");
+    assert!(!entries.iter().any(|e| e["action"] == "spiffe_rejected"),
+        "must not reject a cert from an allow-listed federated zone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_trust_domain_does_not_widen_to_untrusted_zone() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (status, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    assert_eq!(status, StatusCode::FORBIDDEN,
+        "evil.example is NOT in any allow-list; got {status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_trust_domain_composes_with_match_any_san() {
+    // ADR 0452 + 0453 + 0454: match-any flag ON,
+    // DNS primary, secondary SPIFFE in a
+    // FEDERATED zone → request passes and
+    // principal_uri is rewritten to the matched
+    // federated SAN.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_spiffe_trust_match_any_san(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=bob"),
+            ("ssl-client-san-uri",
+             "DNS:bob.internal, URI:spiffe://cluster-b.local/ns/x/sa/bob"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster-b.local/ns/x/sa/bob",
+        "ADR 0453 rewrite reaches into ADR 0454 extras; got {e:?}");
+}

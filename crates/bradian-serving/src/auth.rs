@@ -166,12 +166,24 @@ pub async fn require_bootstrap_admin(
                     // zones. CN + OU still apply.
                     if let Some(trust) = state.trusted_spiffe_trust_domain.read().as_deref() {
                         if let Some(uri) = &d.uri {
-                            let expected = format!("spiffe://{trust}/");
+                            // ADR 0454 — union of primary
+                            // + additional trust domains.
+                            // Federation deployments can
+                            // register one zone per
+                            // cluster; a URI matches if
+                            // it starts with ANY prefix.
+                            let mut expected_prefixes: Vec<String> =
+                                vec![format!("spiffe://{trust}/")];
+                            for extra in state.extra_spiffe_trust_domains.read().iter() {
+                                expected_prefixes.push(format!("spiffe://{extra}/"));
+                            }
+                            let primary_matches = expected_prefixes.iter()
+                                .any(|p| uri.starts_with(p.as_str()));
                             // ADR 0452 — when the opt-in
                             // match-any-SAN flag is set, the
                             // gate accepts the request if ANY
                             // SAN in principal_sans (ADR 0447)
-                            // starts with the trusted prefix.
+                            // starts with ANY trusted prefix.
                             // Default (false) preserves the
                             // original primary-URI-only check.
                             // ADR 0453 — when match-any
@@ -182,11 +194,14 @@ pub async fn require_bootstrap_admin(
                             // identity instead of the
                             // arbitrary first SAN.
                             let any_san_match = if *state.spiffe_trust_match_any_san.read() {
-                                d.sans.iter().find(|s| s.starts_with(&expected)).cloned()
+                                d.sans.iter()
+                                    .find(|s| expected_prefixes.iter()
+                                        .any(|p| s.starts_with(p.as_str())))
+                                    .cloned()
                             } else {
                                 None
                             };
-                            if !uri.starts_with(&expected) && any_san_match.is_none() {
+                            if !primary_matches && any_san_match.is_none() {
                                 // ADR 0422 — strict mode
                                 // rejects the request;
                                 // default (false) drops
@@ -315,7 +330,11 @@ pub async fn require_bootstrap_admin(
                                 // trusted; principal_sans
                                 // (ADR 0447) keeps the full
                                 // list for reference.
-                                if !uri.starts_with(&expected) {
+                                // ADR 0454 — compare against
+                                // the union of all trusted
+                                // prefixes, not just the
+                                // primary.
+                                if !primary_matches {
                                     d.uri = Some(matched);
                                 }
                             }

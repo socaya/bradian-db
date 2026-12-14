@@ -145,6 +145,18 @@ pub struct ServerState {
     /// (ADR 0422/0424/0425) still fires
     /// when NO SAN matches.
     pub spiffe_trust_match_any_san: RwLock<bool>,
+    /// ADR 0454 — additional trusted SPIFFE
+    /// trust domains beyond the primary
+    /// (`trusted_spiffe_trust_domain`).
+    /// Federation deployments running
+    /// workloads in multiple trust zones
+    /// (`cluster-a.local`, `cluster-b.local`)
+    /// add each secondary zone here; the ADR
+    /// 0418 gate accepts a URI if it starts
+    /// with the primary OR any extra prefix.
+    /// Default empty; backward-compat with
+    /// single-domain configurations.
+    pub extra_spiffe_trust_domains: RwLock<Vec<String>>,
     /// ADR 0424 — monotonic counter of SPIFFE
     /// trust-domain rejections (the ADR 0422 /
     /// 0423 strict-mode 403 path). Surfaces in
@@ -285,6 +297,7 @@ impl ServerState {
             trusted_san_uri_header: RwLock::new(None),
             reject_on_spiffe_mismatch: RwLock::new(false),
             spiffe_trust_match_any_san: RwLock::new(false),
+            extra_spiffe_trust_domains: RwLock::new(Vec::new()),
             spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_suppressed_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_total: std::sync::atomic::AtomicU64::new(0),
@@ -379,6 +392,19 @@ impl ServerState {
     /// identity carried as a secondary SAN.
     pub fn set_spiffe_trust_match_any_san(&self, on: bool) {
         *self.spiffe_trust_match_any_san.write() = on;
+    }
+
+    /// ADR 0454 — register an ADDITIONAL
+    /// trusted SPIFFE trust domain beyond
+    /// the primary (`attach_spiffe_trust_domain`).
+    /// Call once per federated zone. The gate
+    /// accepts a URI starting with the primary
+    /// prefix OR any additional prefix.
+    pub fn add_extra_spiffe_trust_domain(&self, trust_domain: impl Into<String>) {
+        let trust = trust_domain.into();
+        if !trust.is_empty() {
+            self.extra_spiffe_trust_domains.write().push(trust);
+        }
     }
 
     /// ADR 0394 — install the memory-pressure harness
