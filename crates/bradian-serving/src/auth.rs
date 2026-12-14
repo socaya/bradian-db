@@ -229,9 +229,8 @@ pub async fn require_bootstrap_admin(
                                             action: "spiffe_rejected".into(),
                                             target: "trust-domain".into(),
                                             plan_fingerprint: None,
-                                            detail: Some(format!(
-                                                "attempted_uri={uri} expected_prefix=spiffe://{trust}/"
-                                            )),
+                                            detail: Some(
+                                                format_rejection_detail(uri, &expected_prefixes)),
                                             duration_ms: None,
                                             duration_us: None,
                                             rows_returned: None,
@@ -271,8 +270,7 @@ pub async fn require_bootstrap_admin(
                                         status: StatusCode::FORBIDDEN,
                                         body: crate::error::ApiError::new(
                                             "spiffe_trust_mismatch",
-                                            format!(
-                                                "forwarded URI {safe_uri} did not match expected prefix spiffe://{trust}/"))
+                                            format_rejection_message(&safe_uri, &expected_prefixes))
                                             .with_uri_hash(uri),
                                     }.into_response());
                                 }
@@ -300,9 +298,8 @@ pub async fn require_bootstrap_admin(
                                         action: "spiffe_suppressed".into(),
                                         target: "trust-domain".into(),
                                         plan_fingerprint: None,
-                                        detail: Some(format!(
-                                            "attempted_uri={safe_uri} expected_prefix=spiffe://{trust}/"
-                                        )),
+                                        detail: Some(
+                                            format_rejection_detail(&safe_uri, &expected_prefixes)),
                                         duration_ms: None,
                                         duration_us: None,
                                         rows_returned: None,
@@ -684,6 +681,46 @@ pub(crate) fn strip_san_type_prefix(s: &str) -> &str {
 /// amplification. 200 chars is long enough for
 /// a real SPIFFE workload ID and a hash prefix
 /// but caps worst-case error-body size.
+/// ADR 0455 — render the expected-prefix set
+/// in audit `detail` fields. Single-element
+/// lists keep the ADR 0423/0428 shape
+/// (`expected_prefix=spiffe://…/`); multi-element
+/// lists enumerate every allow-listed zone
+/// (`expected_prefixes=[spiffe://a/,spiffe://b/]`).
+/// Backward-compat preserved for single-zone
+/// deployments.
+fn format_expected_prefixes(prefixes: &[String]) -> String {
+    match prefixes.len() {
+        0 => "expected_prefixes=[]".into(),
+        1 => format!("expected_prefix={}", prefixes[0]),
+        _ => format!("expected_prefixes=[{}]", prefixes.join(",")),
+    }
+}
+
+/// ADR 0455 — compose the audit `detail` string.
+/// Shape: `attempted_uri=<uri> <expected_prefixes>`.
+fn format_rejection_detail(uri: &str, prefixes: &[String]) -> String {
+    format!("attempted_uri={uri} {}", format_expected_prefixes(prefixes))
+}
+
+/// ADR 0455 — compose the 403 `message` string.
+/// Matches ADR 0427 length-cap semantics; the
+/// prefix list is small by construction.
+/// Single-prefix path keeps the ADR 0426
+/// phrasing byte-for-byte; multi-prefix path
+/// names every zone.
+fn format_rejection_message(safe_uri: &str, prefixes: &[String]) -> String {
+    match prefixes.len() {
+        0 => format!("forwarded URI {safe_uri} did not match any expected prefix"),
+        1 => format!(
+            "forwarded URI {safe_uri} did not match expected prefix {}",
+            prefixes[0]),
+        _ => format!(
+            "forwarded URI {safe_uri} did not match expected prefixes [{}]",
+            prefixes.join(",")),
+    }
+}
+
 fn truncate_uri_for_error(uri: &str) -> String {
     const LIMIT: usize = 200;
     if uri.len() <= LIMIT {

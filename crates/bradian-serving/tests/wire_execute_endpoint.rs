@@ -2103,3 +2103,93 @@ async fn extra_trust_domain_composes_with_match_any_san() {
     assert_eq!(e["principal_uri"], "spiffe://cluster-b.local/ns/x/sa/bob",
         "ADR 0453 rewrite reaches into ADR 0454 extras; got {e:?}");
 }
+
+// ---------- ADR 0455: enumerate expected prefixes in 403 / audit detail ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_403_body_enumerates_all_expected_prefixes_when_multiple() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let msg = v["message"].as_str().unwrap_or("");
+    // ADR 0455: multi-prefix path enumerates
+    // every allow-listed zone in the message.
+    assert!(msg.contains("expected prefixes ["),
+        "multi-prefix message uses the plural form; got {msg}");
+    assert!(msg.contains("spiffe://cluster-a.local/"),
+        "primary zone named; got {msg}");
+    assert!(msg.contains("spiffe://cluster-b.local/"),
+        "extra zone named; got {msg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_403_body_single_prefix_shape_preserved() {
+    // Backward-compat witness: single-zone
+    // deployments continue to see the exact
+    // ADR 0426/0427 phrasing (singular
+    // "expected prefix").
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let msg = v["message"].as_str().unwrap_or("");
+    assert!(msg.contains("expected prefix spiffe://cluster.local/"),
+        "single-prefix: singular phrasing preserved; got {msg}");
+    assert!(!msg.contains("expected prefixes ["),
+        "single-prefix must not use plural form; got {msg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_audit_detail_enumerates_expected_prefixes_when_multiple() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT 1"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "spiffe_rejected").unwrap();
+    let detail = e["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("expected_prefixes=["),
+        "multi-prefix detail uses plural form; got {detail}");
+    assert!(detail.contains("spiffe://cluster-a.local/"),
+        "primary zone named in audit; got {detail}");
+    assert!(detail.contains("spiffe://cluster-b.local/"),
+        "extra zone named in audit; got {detail}");
+}
