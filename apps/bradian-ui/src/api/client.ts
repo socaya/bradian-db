@@ -208,6 +208,13 @@ export const api = {
       /// ANY SAN byte-equals ANY listed
       /// value. Absent-SAN entries pass.
       uri_any_eq_not_in?: string;
+      /// ADR 0457 — filter SPIFFE
+      /// rejection/suppression entries by the
+      /// allow-list they faced. Entry passes
+      /// iff its structured expected_prefixes
+      /// (ADR 0456) contains ANY listed
+      /// value byte-exactly.
+      expected_prefix_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -238,6 +245,7 @@ export const api = {
     if (filters.uri_any_eq_in) params.set('uri_any_eq_in', filters.uri_any_eq_in);
     if (filters.uri_any_prefix_not_in) params.set('uri_any_prefix_not_in', filters.uri_any_prefix_not_in);
     if (filters.uri_any_eq_not_in) params.set('uri_any_eq_not_in', filters.uri_any_eq_not_in);
+    if (filters.expected_prefix_in) params.set('expected_prefix_in', filters.expected_prefix_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

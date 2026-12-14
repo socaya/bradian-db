@@ -2447,3 +2447,104 @@ async fn audit_tail_uri_any_eq_not_in_vs_uri_not_eq_in_shows_scope() {
     assert_eq!(ts2, Vec::<i64>::new(),
         "cross-SAN exact negation drops alice (evil secondary); got {ts2:?}");
 }
+
+// ---------- ADR 0457: expected_prefix_in filter ----------
+
+fn sample_entry_with_expected_prefixes(ts: i64, action: &str, prefixes: &[&str]) -> AuditEntry {
+    let mut e = sample_entry_as(ts, action, "mal");
+    e.expected_prefixes = prefixes.iter().map(|s| s.to_string()).collect();
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_in_matches_entries_with_listed_zone() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // reject against primary=cluster-a +
+        // extra=cluster-b. Should match when
+        // filter includes cluster-b.
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+            "spiffe://cluster-b.local/",
+        ]),
+        // reject against ONLY cluster-c.
+        // Should NOT match on cluster-b filter.
+        sample_entry_with_expected_prefixes(2, "spiffe_rejected", &[
+            "spiffe://cluster-c.local/",
+        ]),
+        // non-SPIFFE path: no expected_prefixes.
+        sample_entry_as(3, "execute_rows", "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_in=spiffe%3A%2F%2Fcluster-b.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "only the entry whose allow-list included cluster-b matches; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_in_csv_union_matches_either() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+        ]),
+        sample_entry_with_expected_prefixes(2, "spiffe_suppressed", &[
+            "spiffe://cluster-b.local/",
+        ]),
+        sample_entry_with_expected_prefixes(3, "spiffe_rejected", &[
+            "spiffe://cluster-c.local/",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_in=spiffe%3A%2F%2Fcluster-a.local%2F%2Cspiffe%3A%2F%2Fcluster-b.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2],
+        "union matches cluster-a + cluster-b entries; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_in_excludes_non_spiffe_paths() {
+    // Positive filter; non-SPIFFE entries (no
+    // expected_prefixes field) can't match.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+        ]),
+        sample_entry_as(2, "execute_rows", "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_in=spiffe%3A%2F%2Fcluster-a.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "non-SPIFFE execute_rows entry can't satisfy; got {ts:?}");
+}

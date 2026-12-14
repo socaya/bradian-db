@@ -343,6 +343,17 @@ pub struct AuditTailParams {
     /// (absence-is-pass). Last piece of the
     /// cross-SAN filter symmetry matrix.
     pub uri_any_eq_not_in: Option<String>,
+    /// ADR 0457 — comma-separated allow-list
+    /// prefix set. Entry passes iff its
+    /// structured `expected_prefixes`
+    /// (ADR 0456) contains ANY configured
+    /// value byte-exactly. Lets SIEM
+    /// dashboards query "rejections where
+    /// cluster-b.local was in the allow-list"
+    /// without regexing the `detail` string.
+    /// Entries without `expected_prefixes`
+    /// (every non-SPIFFE path) fail.
+    pub expected_prefix_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -532,6 +543,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        expected_prefix_in: params.expected_prefix_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -607,6 +623,8 @@ struct AuditTailFilters {
     uri_any_prefix_not_in: Option<Vec<String>>,
     /// ADR 0451 — pre-parsed cross-SAN exact negation set.
     uri_any_eq_not_in:     Option<Vec<String>>,
+    /// ADR 0457 — pre-parsed allow-list prefix set.
+    expected_prefix_in:    Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -790,6 +808,16 @@ impl AuditTailFilters {
             let hit = entry.principal_sans.iter()
                 .any(|san| set.iter().any(|v| v.as_str() == san.as_str()));
             if hit { return false; }
+        }
+        if let Some(set) = &self.expected_prefix_in {
+            // ADR 0457 — entry passes iff its
+            // structured expected_prefixes
+            // (ADR 0456) contains ANY configured
+            // value byte-exactly. Absent-field
+            // entries (non-SPIFFE paths) fail.
+            let hit = entry.expected_prefixes.iter()
+                .any(|p| set.iter().any(|v| v.as_str() == p.as_str()));
+            if !hit { return false; }
         }
         true
     }
