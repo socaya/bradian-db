@@ -174,9 +174,19 @@ pub async fn require_bootstrap_admin(
                             // starts with the trusted prefix.
                             // Default (false) preserves the
                             // original primary-URI-only check.
-                            let any_sans_match = *state.spiffe_trust_match_any_san.read()
-                                && d.sans.iter().any(|s| s.starts_with(&expected));
-                            if !uri.starts_with(&expected) && !any_sans_match {
+                            // ADR 0453 — when match-any
+                            // accepts via a SECONDARY SAN
+                            // (primary didn't match), rewrite
+                            // principal_uri to that SAN so
+                            // audit records the trusted
+                            // identity instead of the
+                            // arbitrary first SAN.
+                            let any_san_match = if *state.spiffe_trust_match_any_san.read() {
+                                d.sans.iter().find(|s| s.starts_with(&expected)).cloned()
+                            } else {
+                                None
+                            };
+                            if !uri.starts_with(&expected) && any_san_match.is_none() {
                                 // ADR 0422 — strict mode
                                 // rejects the request;
                                 // default (false) drops
@@ -295,6 +305,19 @@ pub async fn require_bootstrap_admin(
                                     });
                                 }
                                 d.uri = None;
+                            } else if let Some(matched) = any_san_match {
+                                // ADR 0453 — primary didn't
+                                // match but a secondary SAN
+                                // did. Rewrite principal_uri
+                                // to the matched SPIFFE
+                                // identity so audit records
+                                // which workload was actually
+                                // trusted; principal_sans
+                                // (ADR 0447) keeps the full
+                                // list for reference.
+                                if !uri.starts_with(&expected) {
+                                    d.uri = Some(matched);
+                                }
                             }
                         }
                     }

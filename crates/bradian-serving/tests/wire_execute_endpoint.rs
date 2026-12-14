@@ -1940,3 +1940,99 @@ async fn spiffe_trust_match_any_san_rejects_when_no_san_in_zone() {
     assert_eq!(status, StatusCode::FORBIDDEN,
         "ADR 0452: no SAN in trusted zone → still 403; got {status:?}");
 }
+
+// ---------- ADR 0453: principal_uri rewritten to matched SAN ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_match_any_san_rewrites_principal_uri_to_matched_identity() {
+    // ADR 0452 opt-in accepts a DNS-primary /
+    // SPIFFE-secondary cert. ADR 0453: audit's
+    // principal_uri reflects the matched SPIFFE
+    // SAN, not the DNS first.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_spiffe_trust_match_any_san(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "DNS:alice.internal, URI:spiffe://cluster.local/ns/db/sa/alice"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    // ADR 0453: the trusted SPIFFE identity is
+    // what shows up in principal_uri — NOT the
+    // DNS primary.
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
+        "ADR 0453 rewrites principal_uri to the matched SAN; got {e:?}");
+    // principal_sans preserves the FULL list
+    // so operators can see what the cert
+    // actually carried.
+    let arr = e["principal_sans"].as_array().unwrap();
+    let got: Vec<String> = arr.iter()
+        .map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, vec![
+        "alice.internal",
+        "spiffe://cluster.local/ns/db/sa/alice",
+    ], "principal_sans unchanged (full list in header order)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_match_any_san_leaves_primary_match_untouched() {
+    // Backward-compat: when the PRIMARY SAN
+    // already matches the trust zone, the
+    // ADR 0453 rewrite is a no-op —
+    // principal_uri stays as the (already
+    // matching) primary.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_spiffe_trust_match_any_san(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "URI:spiffe://cluster.local/ns/db/sa/alice, DNS:alice.internal"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
+        "primary already matches; stays untouched; got {e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_match_any_san_off_does_not_rewrite_principal_uri() {
+    // When the opt-in flag is OFF, the
+    // ADR 0453 rewrite can't fire (because
+    // ADR 0452 match-any never fires). A
+    // SPIFFE-primary cert still records the
+    // primary SPIFFE URI; a DNS-primary cert
+    // gets rejected (tested in ADR 0452).
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    // Flag OFF.
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+        &[
+            ("ssl-client-s-dn", "CN=alice"),
+            ("ssl-client-san-uri",
+             "URI:spiffe://cluster.local/ns/db/sa/alice, DNS:alice.internal"),
+        ],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert_eq!(e["principal_uri"], "spiffe://cluster.local/ns/db/sa/alice",
+        "flag-off + SPIFFE-primary: principal_uri unchanged; got {e:?}");
+}
