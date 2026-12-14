@@ -1187,6 +1187,7 @@ async fn wire_execute(
                                 principal_ou_all: principal_ou_all_at.clone(),
                                 principal_uri: principal_uri_at.clone(),
                                 principal_sans: principal_sans_at.clone(),
+                                expected_prefixes: Vec::new(),
                             });
                         }
                         return Ok(Json(WireExecuteResponse::ErrorMsg {
@@ -1222,6 +1223,7 @@ async fn wire_execute(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
             WireExecuteResponse::RowSet {
@@ -1255,6 +1257,7 @@ async fn wire_execute(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
             WireExecuteResponse::Command {
@@ -1291,6 +1294,7 @@ async fn wire_execute(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
             WireExecuteResponse::ErrorMsg {
@@ -1510,6 +1514,7 @@ async fn wire_stream(
                                 principal_ou_all: principal_ou_all_at.clone(),
                             principal_uri: principal_uri_at.clone(),
                             principal_sans: principal_sans_at.clone(),
+                            expected_prefixes: Vec::new(),
                         });
                     }
                     push(&mut body, WireStreamFrame::Error {
@@ -1559,6 +1564,7 @@ async fn wire_stream(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
         }
@@ -1589,6 +1595,7 @@ async fn wire_stream(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
         }
@@ -1617,6 +1624,7 @@ async fn wire_stream(
                                 principal_ou_all: principal_ou_all_at.clone(),
                     principal_uri: principal_uri_at.clone(),
                     principal_sans: principal_sans_at.clone(),
+                    expected_prefixes: Vec::new(),
                 });
             }
             push(&mut body, WireStreamFrame::Error {

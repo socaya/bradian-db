@@ -2193,3 +2193,69 @@ async fn spiffe_audit_detail_enumerates_expected_prefixes_when_multiple() {
     assert!(detail.contains("spiffe://cluster-b.local/"),
         "extra zone named in audit; got {detail}");
 }
+
+// ---------- ADR 0456: structured expected_prefixes audit field ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_audit_carries_structured_expected_prefixes() {
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT 1"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "spiffe_rejected").unwrap();
+    // ADR 0456: expected_prefixes as structured
+    // JSON array, not a string to be regexed.
+    let arr = e["expected_prefixes"].as_array()
+        .expect("structured expected_prefixes must be present");
+    let got: Vec<String> = arr.iter()
+        .map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, vec![
+        "spiffe://cluster-a.local/",
+        "spiffe://cluster-b.local/",
+    ], "primary + extra enumerated in header order");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_suppressed_audit_carries_structured_expected_prefixes() {
+    // Fail-soft path (ADR 0418 default) also
+    // records the structured field.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let (_s, _b) = post_execute_with_headers(
+        state,
+        r#"{"sql":"SELECT 1"}"#,
+        &[("x-forwarded-client-cert",
+           r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)],
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "spiffe_suppressed").unwrap();
+    let arr = e["expected_prefixes"].as_array().unwrap();
+    let got: Vec<String> = arr.iter()
+        .map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, vec!["spiffe://cluster.local/"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_spiffe_audit_omits_expected_prefixes_field() {
+    // Backward-compat: every other audit path
+    // (execute_rows etc) omits the field
+    // entirely via serde Vec::is_empty skip.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    let (_s, _b) = post_execute(
+        state,
+        r#"{"sql":"SELECT id FROM t.public.items"}"#,
+    ).await;
+    let entries = read_audit_lines(&audit_path);
+    let e = entries.iter().find(|e| e["action"] == "execute_rows").unwrap();
+    assert!(e.get("expected_prefixes").is_none(),
+        "non-SPIFFE audit must omit expected_prefixes; got {e:?}");
+}

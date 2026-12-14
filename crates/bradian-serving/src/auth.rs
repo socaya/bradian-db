@@ -245,6 +245,7 @@ pub async fn require_bootstrap_admin(
                                             principal_ou_all: d.ou_all.clone(),
                                             principal_uri: None,
                                             principal_sans: Vec::new(),
+                                            expected_prefixes: expected_prefixes.clone(),
                                         });
                                     }
                                     // ADR 0426 — typed JSON
@@ -314,6 +315,7 @@ pub async fn require_bootstrap_admin(
                                         principal_ou_all: d.ou_all.clone(),
                                         principal_uri: None,
                                         principal_sans: Vec::new(),
+                                        expected_prefixes: expected_prefixes.clone(),
                                     });
                                 }
                                 d.uri = None;

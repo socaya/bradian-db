@@ -194,6 +194,22 @@ pub struct AuditEntry {
     /// field is the uniform cross-path handle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub principal_sans: Vec<String>,
+    /// ADR 0456 — every expected SPIFFE
+    /// trust-domain prefix at the time of
+    /// this rejection. Populated on
+    /// `spiffe_rejected` / `spiffe_suppressed`
+    /// entries only. Mirrors the ADR 0455
+    /// human-readable `detail` as structured
+    /// data so SIEM pipelines can filter by
+    /// allow-listed zone without regexing
+    /// the string. Empty-vec
+    /// `skip_serializing_if` preserves
+    /// backward-compat: entries that
+    /// predate ADR 0456 or that come from
+    /// non-SPIFFE paths serialize without
+    /// the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_prefixes: Vec<String>,
     /// ADR 0398 — microseconds the handler spent
     /// INSIDE `SqlEngine::execute_with_control`
     /// (parse + plan + scan + emit, lumped since
@@ -272,6 +288,7 @@ mod tests {
             principal_ou_all: Vec::new(),
             principal_uri: None,
             principal_sans: Vec::new(),
+            expected_prefixes: Vec::new(),
         })
         .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -307,6 +324,7 @@ mod tests {
             principal_ou_all: Vec::new(),
             principal_uri: None,
             principal_sans: Vec::new(),
+            expected_prefixes: Vec::new(),
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -328,6 +346,7 @@ mod tests {
             principal_ou_all: Vec::new(),
             principal_uri: None,
             principal_sans: Vec::new(),
+            expected_prefixes: Vec::new(),
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -373,6 +392,7 @@ mod tests {
             principal_ou_all: Vec::new(),
             principal_uri: None,
             principal_sans: Vec::new(),
+            expected_prefixes: Vec::new(),
         }).unwrap();
         log.record(&AuditEntry {
             timestamp_ms: 2,
@@ -394,6 +414,7 @@ mod tests {
             principal_ou_all: Vec::new(),
             principal_uri: None,
             principal_sans: Vec::new(),
+            expected_prefixes: Vec::new(),
         }).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
