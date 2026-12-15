@@ -149,6 +149,16 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_forbidden_non_admin_total ADR 0440 403 responses for principals with a non-admin role\n\
          # TYPE bradian_forbidden_non_admin_total counter\n\
          bradian_forbidden_non_admin_total {forbidden_non_admin}\n"));
+    // ADR 0460 — counter for the ADR 0453
+    // match-any-SAN fallback. High rate =
+    // proxy is consistently putting a
+    // non-trusted SAN first.
+    let spiffe_rewrote = state.spiffe_rewrote_principal_uri_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_spiffe_rewrote_principal_uri_total ADR 0453 match-any fallback rewrites of principal_uri from primary to secondary SAN\n\
+         # TYPE bradian_spiffe_rewrote_principal_uri_total counter\n\
+         bradian_spiffe_rewrote_principal_uri_total {spiffe_rewrote}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],

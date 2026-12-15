@@ -194,6 +194,19 @@ pub struct ServerState {
     /// ADR 0459 — sub-counter for the
     /// "invalid bearer token" slice.
     pub bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64,
+    /// ADR 0460 — bumps each time the ADR
+    /// 0453 match-any fallback rewrites
+    /// `principal_uri` from the arbitrary
+    /// first SAN to a secondary that
+    /// matched the trusted prefix. Dashboards
+    /// can detect proxy misconfiguration
+    /// where primary-SAN selection is
+    /// consistently wrong (frequent rewrites)
+    /// vs correctly configured (rewrites
+    /// rare). Zero unless both ADR 0452 opt-in
+    /// is active AND a secondary SAN ever
+    /// wins over the primary.
+    pub spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -316,6 +329,7 @@ impl ServerState {
             bearer_unauthorized_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_missing_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64::new(0),
+            spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64::new(0),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }

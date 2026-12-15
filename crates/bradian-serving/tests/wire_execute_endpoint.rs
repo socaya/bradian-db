@@ -2359,3 +2359,106 @@ async fn bearer_unauthorized_sum_invariant_holds_under_mixed_traffic() {
     assert!(body.contains("bradian_bearer_unauthorized_invalid_total 3"),
         "sub-counters sum to aggregate (invariant witness)");
 }
+
+// ---------- ADR 0460: spiffe_rewrote_principal_uri_total ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rewrote_counter_bumps_on_match_any_fallback() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_spiffe_trust_match_any_san(true);
+    let token = admin_token();
+    let app = router(state);
+    // Fire two requests whose primary SAN is DNS
+    // but secondary SPIFFE matches — triggers the
+    // ADR 0453 rewrite twice.
+    for _ in 0..2 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("ssl-client-s-dn", "CN=alice")
+                .header("ssl-client-san-uri",
+                    "DNS:alice.internal, URI:spiffe://cluster.local/ns/db/sa/alice")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rewrote_principal_uri_total 2"),
+        "counter at 2 after two rewrites; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rewrote_counter_does_not_bump_on_primary_match() {
+    // Primary SAN is already in the trust zone →
+    // ADR 0453 rewrite is a no-op; counter stays
+    // at 0.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_subject_dn_header("ssl-client-s-dn");
+    state.attach_san_uri_header("ssl-client-san-uri");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_spiffe_trust_match_any_san(true);
+    let token = admin_token();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("ssl-client-s-dn", "CN=alice")
+            .header("ssl-client-san-uri",
+                "URI:spiffe://cluster.local/ns/db/sa/alice, DNS:alice.internal")
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rewrote_principal_uri_total 0"),
+        "primary-match path does not bump counter; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rewrote_counter_does_not_bump_when_match_any_off() {
+    // Without the ADR 0452 opt-in, the whole
+    // rewrite branch is unreachable; counter
+    // stays at 0 even for SPIFFE-primary certs.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    let token = admin_token();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/ns/db/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rewrote_principal_uri_total 0"),
+        "match-any off: counter unreachable; body=\n{body}");
+}

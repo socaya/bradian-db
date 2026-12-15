@@ -343,8 +343,14 @@ pub async fn require_bootstrap_admin(
                                 // the union of all trusted
                                 // prefixes, not just the
                                 // primary.
+                                // ADR 0460 — count each
+                                // rewrite so dashboards
+                                // detect frequent fallback
+                                // (= proxy misconfig).
                                 if !primary_matches {
                                     d.uri = Some(matched);
+                                    state.spiffe_rewrote_principal_uri_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 }
                             }
                         }
