@@ -181,6 +181,19 @@ pub struct ServerState {
     /// credential scans or misconfigured
     /// clients without parsing audit JSONL.
     pub bearer_unauthorized_total: std::sync::atomic::AtomicU64,
+    /// ADR 0459 — sub-counter for the
+    /// "missing Authorization header" slice
+    /// of `bearer_unauthorized_total`. Lets
+    /// dashboards distinguish probe /
+    /// misconfigured-client noise from
+    /// credential-scanning (invalid tokens)
+    /// without parsing ADR 0440 message
+    /// bodies. The aggregate counter stays
+    /// (missing + invalid = aggregate).
+    pub bearer_unauthorized_missing_total: std::sync::atomic::AtomicU64,
+    /// ADR 0459 — sub-counter for the
+    /// "invalid bearer token" slice.
+    pub bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -301,6 +314,8 @@ impl ServerState {
             spiffe_rejected_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_suppressed_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_total: std::sync::atomic::AtomicU64::new(0),
+            bearer_unauthorized_missing_total: std::sync::atomic::AtomicU64::new(0),
+            bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64::new(0),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }

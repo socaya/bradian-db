@@ -2259,3 +2259,103 @@ async fn non_spiffe_audit_omits_expected_prefixes_field() {
     assert!(e.get("expected_prefixes").is_none(),
         "non-SPIFFE audit must omit expected_prefixes; got {e:?}");
 }
+
+// ---------- ADR 0459: split missing-vs-invalid bearer sub-counters ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bearer_unauthorized_missing_sub_counter_only_bumps_on_missing() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    // Fire 3 missing-header requests.
+    for _ in 0..3 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    // Aggregate = missing + invalid.
+    assert!(body.contains("bradian_bearer_unauthorized_total 3"),
+        "aggregate at 3; body=\n{body}");
+    assert!(body.contains("bradian_bearer_unauthorized_missing_total 3"),
+        "missing sub-counter at 3; body=\n{body}");
+    assert!(body.contains("bradian_bearer_unauthorized_invalid_total 0"),
+        "invalid sub-counter unchanged at 0; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bearer_unauthorized_invalid_sub_counter_only_bumps_on_wrong_token() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    // Fire 2 wrong-token requests.
+    for _ in 0..2 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", "Bearer not-registered-token-xxxxxxxxxxxxxx")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_bearer_unauthorized_total 2"));
+    assert!(body.contains("bradian_bearer_unauthorized_missing_total 0"),
+        "missing sub-counter unchanged; body=\n{body}");
+    assert!(body.contains("bradian_bearer_unauthorized_invalid_total 2"),
+        "invalid sub-counter at 2; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bearer_unauthorized_sum_invariant_holds_under_mixed_traffic() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    let app = router(state);
+    // 2 missing + 3 invalid.
+    for _ in 0..2 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    for _ in 0..3 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", "Bearer not-registered-abcdefghijklmnop")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_bearer_unauthorized_total 5"),
+        "aggregate = 2 + 3 = 5; body=\n{body}");
+    assert!(body.contains("bradian_bearer_unauthorized_missing_total 2"));
+    assert!(body.contains("bradian_bearer_unauthorized_invalid_total 3"),
+        "sub-counters sum to aggregate (invariant witness)");
+}

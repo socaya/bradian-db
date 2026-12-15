@@ -128,6 +128,21 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_bearer_unauthorized_total ADR 0440 401 responses (missing or invalid bearer)\n\
          # TYPE bradian_bearer_unauthorized_total counter\n\
          bradian_bearer_unauthorized_total {bearer_unauthorized}\n"));
+    // ADR 0459 — sub-counters splitting the
+    // aggregate. missing + invalid =
+    // bearer_unauthorized_total (invariant).
+    let bearer_missing = state.bearer_unauthorized_missing_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_bearer_unauthorized_missing_total ADR 0459 slice of _total: no Authorization header\n\
+         # TYPE bradian_bearer_unauthorized_missing_total counter\n\
+         bradian_bearer_unauthorized_missing_total {bearer_missing}\n"));
+    let bearer_invalid = state.bearer_unauthorized_invalid_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_bearer_unauthorized_invalid_total ADR 0459 slice of _total: wrong token\n\
+         # TYPE bradian_bearer_unauthorized_invalid_total counter\n\
+         bradian_bearer_unauthorized_invalid_total {bearer_invalid}\n"));
     let forbidden_non_admin = state.forbidden_non_admin_total
         .load(std::sync::atomic::Ordering::SeqCst);
     body.push_str(&format!(

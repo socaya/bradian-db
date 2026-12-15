@@ -29,7 +29,13 @@ pub async fn require_bootstrap_admin(
             // ADR 0441 — bump before returning so
             // dashboards see every missing-bearer
             // attempt.
+            // ADR 0459 — also bump the "missing"
+            // sub-counter so operators can split
+            // probe/health-check noise from
+            // credential-scanning.
             state.bearer_unauthorized_total
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            state.bearer_unauthorized_missing_total
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(crate::error::ApiErrorResponse {
                 status: StatusCode::UNAUTHORIZED,
@@ -40,7 +46,11 @@ pub async fn require_bootstrap_admin(
         Some(value) => match state.api_tokens.resolve(value) {
             Some(p) => p,
             None    => {
+                // ADR 0459 — "invalid bearer"
+                // sub-counter + aggregate.
                 state.bearer_unauthorized_total
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                state.bearer_unauthorized_invalid_total
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(crate::error::ApiErrorResponse {
                     status: StatusCode::UNAUTHORIZED,
