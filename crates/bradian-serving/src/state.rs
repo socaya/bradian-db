@@ -436,6 +436,52 @@ impl ServerState {
         }
     }
 
+    /// ADR 0461 — remove a specific extra
+    /// trust domain at runtime. Returns the
+    /// number of entries removed (0 if not
+    /// present, ≥1 if the same zone was
+    /// added multiple times — the full
+    /// matching set is removed). No-op on
+    /// an empty name. The primary
+    /// (`trusted_spiffe_trust_domain`) is
+    /// untouched; remove it via
+    /// `clear_spiffe_trust_domain` if
+    /// needed.
+    pub fn remove_extra_spiffe_trust_domain(&self, trust_domain: &str) -> usize {
+        if trust_domain.is_empty() { return 0; }
+        let mut extras = self.extra_spiffe_trust_domains.write();
+        let before = extras.len();
+        extras.retain(|t| t != trust_domain);
+        before - extras.len()
+    }
+
+    /// ADR 0461 — remove every extra trust
+    /// domain at once. Returns the count
+    /// of entries removed. Primary untouched.
+    pub fn clear_extra_spiffe_trust_domains(&self) -> usize {
+        let mut extras = self.extra_spiffe_trust_domains.write();
+        let n = extras.len();
+        extras.clear();
+        n
+    }
+
+    /// ADR 0461 — atomically replace the
+    /// entire extras list. Pass an empty
+    /// iterator to clear. Deduping and
+    /// empty-string filtering mirror
+    /// `add_extra_spiffe_trust_domain`.
+    pub fn replace_extra_spiffe_trust_domains<I, S>(&self, trust_domains: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let fresh: Vec<String> = trust_domains.into_iter()
+            .map(Into::into)
+            .filter(|s| !s.is_empty())
+            .collect();
+        *self.extra_spiffe_trust_domains.write() = fresh;
+    }
+
     /// ADR 0394 — install the memory-pressure harness
     /// the HTTP SQL bridge admits row-set emissions
     /// against. Mirrors `WireServer::with_memory_pressure`

@@ -2462,3 +2462,145 @@ async fn spiffe_rewrote_counter_does_not_bump_when_match_any_off() {
     assert!(body.contains("bradian_spiffe_rewrote_principal_uri_total 0"),
         "match-any off: counter unreachable; body=\n{body}");
 }
+
+// ---------- ADR 0461: runtime remove/replace of ADR 0454 extras ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_trust_domain_removed_at_runtime_stops_accepting_zone() {
+    // Operator decommissions cluster-b. A cert
+    // from that zone should now be rejected.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    // First request: cluster-b cert passes.
+    let app1 = router(state.clone());
+    let r1 = app1.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=bob";URI=spiffe://cluster-b.local/ns/x/sa/bob"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK, "cluster-b trusted initially");
+    // Remove cluster-b.
+    let removed = state.remove_extra_spiffe_trust_domain("cluster-b.local");
+    assert_eq!(removed, 1);
+    // Same cert now rejects.
+    let app2 = router(state);
+    let r2 = app2.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=bob";URI=spiffe://cluster-b.local/ns/x/sa/bob"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN,
+        "cluster-b removed → reject; got {}", r2.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_extra_trust_domain_leaves_primary_untouched() {
+    // Primary is cluster-a, extra is cluster-b.
+    // After removing cluster-b, cluster-a certs
+    // still pass.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.remove_extra_spiffe_trust_domain("cluster-b.local");
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster-a.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK,
+        "primary untouched after extras removal; got {}", r.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_extra_trust_domains_atomically_swaps_the_set() {
+    // Start with [cluster-b, cluster-c].
+    // Replace with [cluster-d]. cluster-b and -c
+    // are now rejected; cluster-d passes.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.add_extra_spiffe_trust_domain("cluster-c.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.replace_extra_spiffe_trust_domains(vec!["cluster-d.local"]);
+    let app = router(state);
+    // cluster-b cert rejects.
+    let r_b = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=bob";URI=spiffe://cluster-b.local/sa/bob"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r_b.status(), StatusCode::FORBIDDEN, "cluster-b removed by replace");
+    // cluster-d cert passes.
+    let r_d = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=dan";URI=spiffe://cluster-d.local/sa/dan"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r_d.status(), StatusCode::OK, "cluster-d added by replace");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_extra_trust_domains_removes_all_extras() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.add_extra_spiffe_trust_domain("cluster-c.local");
+    let cleared = state.clear_extra_spiffe_trust_domains();
+    assert_eq!(cleared, 2);
+    assert_eq!(state.extra_spiffe_trust_domains.read().len(), 0);
+}
+
+#[test]
+fn remove_extra_trust_domain_returns_zero_for_unknown_zone() {
+    use bradian_serving::{AnalyticsEngine, ServerState};
+    use bradian_catalog::Catalog;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    let anadir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        anadir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(anadir);
+    let state = ServerState::new(engine);
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    let removed = state.remove_extra_spiffe_trust_domain("not-registered");
+    assert_eq!(removed, 0);
+    assert_eq!(state.extra_spiffe_trust_domains.read().len(), 1);
+}
