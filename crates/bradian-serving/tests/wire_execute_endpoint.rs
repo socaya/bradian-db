@@ -2604,3 +2604,94 @@ fn remove_extra_trust_domain_returns_zero_for_unknown_zone() {
     assert_eq!(removed, 0);
     assert_eq!(state.extra_spiffe_trust_domains.read().len(), 1);
 }
+
+// ---------- ADR 0462: clear primary trust domain + extras-only gating ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_spiffe_trust_domain_leaves_extras_still_gating() {
+    // Primary cluster-a + extra cluster-b.
+    // After clearing primary, cluster-b extra
+    // STILL gates: cluster-b passes,
+    // cluster-a (now untrusted) rejects.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.add_extra_spiffe_trust_domain("cluster-b.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let had = state.clear_spiffe_trust_domain();
+    assert!(had);
+    let app = router(state);
+    // cluster-b cert still passes (extras-only
+    // gating witness).
+    let r_b = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=bob";URI=spiffe://cluster-b.local/sa/bob"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r_b.status(), StatusCode::OK,
+        "extras-only still gates: cluster-b accepted; got {}", r_b.status());
+    // cluster-a cert now REJECTS (primary cleared).
+    let r_a = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster-a.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r_a.status(), StatusCode::FORBIDDEN,
+        "primary cleared: cluster-a now untrusted; got {}", r_a.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_spiffe_trust_domain_with_no_extras_makes_gate_dormant() {
+    // Primary cleared AND no extras → gate
+    // dormant: a "spiffe://evil.example/..."
+    // URI that would normally reject now
+    // passes (no allow-list at all).
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.clear_spiffe_trust_domain();
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK,
+        "no primary + no extras: gate dormant; got {}", r.status());
+}
+
+#[test]
+fn clear_spiffe_trust_domain_returns_false_when_already_empty() {
+    use bradian_serving::{AnalyticsEngine, ServerState};
+    use bradian_catalog::Catalog;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    let anadir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        anadir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(anadir);
+    let state = ServerState::new(engine);
+    assert!(!state.clear_spiffe_trust_domain(), "nothing to clear");
+    state.attach_spiffe_trust_domain("cluster-a.local");
+    assert!(state.clear_spiffe_trust_domain(), "cleared primary");
+    assert!(!state.clear_spiffe_trust_domain(), "idempotent");
+}

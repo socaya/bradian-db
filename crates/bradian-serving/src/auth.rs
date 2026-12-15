@@ -174,7 +174,22 @@ pub async fn require_bootstrap_admin(
                     // log doesn't carry workload
                     // identities from untrusted
                     // zones. CN + OU still apply.
-                    if let Some(trust) = state.trusted_spiffe_trust_domain.read().as_deref() {
+                    // ADR 0462 — compute the effective
+                    // allow-list up front. ADR 0454
+                    // extras alone can gate when the
+                    // primary is cleared at runtime
+                    // (ADR 0461 + 0462). Empty list =
+                    // gate dormant (no SPIFFE
+                    // configured).
+                    let primary_trust = state.trusted_spiffe_trust_domain.read().clone();
+                    let mut expected_prefixes: Vec<String> = Vec::new();
+                    if let Some(trust) = &primary_trust {
+                        expected_prefixes.push(format!("spiffe://{trust}/"));
+                    }
+                    for extra in state.extra_spiffe_trust_domains.read().iter() {
+                        expected_prefixes.push(format!("spiffe://{extra}/"));
+                    }
+                    if !expected_prefixes.is_empty() {
                         if let Some(uri) = &d.uri {
                             // ADR 0454 — union of primary
                             // + additional trust domains.
@@ -182,11 +197,6 @@ pub async fn require_bootstrap_admin(
                             // register one zone per
                             // cluster; a URI matches if
                             // it starts with ANY prefix.
-                            let mut expected_prefixes: Vec<String> =
-                                vec![format!("spiffe://{trust}/")];
-                            for extra in state.extra_spiffe_trust_domains.read().iter() {
-                                expected_prefixes.push(format!("spiffe://{extra}/"));
-                            }
                             let primary_matches = expected_prefixes.iter()
                                 .any(|p| uri.starts_with(p.as_str()));
                             // ADR 0452 — when the opt-in

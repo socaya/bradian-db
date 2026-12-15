@@ -383,6 +383,24 @@ impl ServerState {
         *self.trusted_spiffe_trust_domain.write() = Some(trust_domain.into());
     }
 
+    /// ADR 0462 — clear the primary trust
+    /// domain at runtime. Returns `true` if
+    /// a primary was set and is now gone;
+    /// `false` if already cleared. Extras
+    /// (ADR 0454) are untouched, so a
+    /// deployment with only extras
+    /// configured still gates on those.
+    /// With NO extras either, the gate
+    /// becomes dormant (every SPIFFE URI
+    /// passes — equivalent to never having
+    /// configured a trust domain).
+    pub fn clear_spiffe_trust_domain(&self) -> bool {
+        let mut slot = self.trusted_spiffe_trust_domain.write();
+        let had = slot.is_some();
+        *slot = None;
+        had
+    }
+
     /// ADR 0421 — install the nginx-style
     /// SAN-URI sibling header name. Paired with
     /// `attach_subject_dn_header` the two
