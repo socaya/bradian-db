@@ -354,6 +354,15 @@ pub struct AuditTailParams {
     /// Entries without `expected_prefixes`
     /// (every non-SPIFFE path) fail.
     pub expected_prefix_in: Option<String>,
+    /// ADR 0458 — symmetric negation of
+    /// `expected_prefix_in`. EXCLUDES
+    /// entries whose `expected_prefixes`
+    /// contains ANY configured value.
+    /// Entries without `expected_prefixes`
+    /// (non-SPIFFE paths) pass (absence-is-
+    /// pass, matching ADR 0432 / 0437 /
+    /// 0439 / 0444 / 0450 negations).
+    pub expected_prefix_not_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -548,6 +557,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        expected_prefix_not_in: params.expected_prefix_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -624,7 +638,9 @@ struct AuditTailFilters {
     /// ADR 0451 — pre-parsed cross-SAN exact negation set.
     uri_any_eq_not_in:     Option<Vec<String>>,
     /// ADR 0457 — pre-parsed allow-list prefix set.
-    expected_prefix_in:    Option<Vec<String>>,
+    expected_prefix_in:     Option<Vec<String>>,
+    /// ADR 0458 — pre-parsed allow-list negation set.
+    expected_prefix_not_in: Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -818,6 +834,15 @@ impl AuditTailFilters {
             let hit = entry.expected_prefixes.iter()
                 .any(|p| set.iter().any(|v| v.as_str() == p.as_str()));
             if !hit { return false; }
+        }
+        if let Some(set) = &self.expected_prefix_not_in {
+            // ADR 0458 — EXCLUDE if any configured
+            // value is in the entry's allow-list.
+            // Absent-field entries pass
+            // (absence-is-pass).
+            let hit = entry.expected_prefixes.iter()
+                .any(|p| set.iter().any(|v| v.as_str() == p.as_str()));
+            if hit { return false; }
         }
         true
     }

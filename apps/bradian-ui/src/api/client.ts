@@ -215,6 +215,11 @@ export const api = {
       /// (ADR 0456) contains ANY listed
       /// value byte-exactly.
       expected_prefix_in?: string;
+      /// ADR 0458 — symmetric negation.
+      /// Excludes entries whose allow-list
+      /// contains ANY listed value.
+      /// Non-SPIFFE entries pass.
+      expected_prefix_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -246,6 +251,7 @@ export const api = {
     if (filters.uri_any_prefix_not_in) params.set('uri_any_prefix_not_in', filters.uri_any_prefix_not_in);
     if (filters.uri_any_eq_not_in) params.set('uri_any_eq_not_in', filters.uri_any_eq_not_in);
     if (filters.expected_prefix_in) params.set('expected_prefix_in', filters.expected_prefix_in);
+    if (filters.expected_prefix_not_in) params.set('expected_prefix_not_in', filters.expected_prefix_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };

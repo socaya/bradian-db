@@ -2548,3 +2548,100 @@ async fn audit_tail_expected_prefix_in_excludes_non_spiffe_paths() {
     assert_eq!(ts, vec![1],
         "non-SPIFFE execute_rows entry can't satisfy; got {ts:?}");
 }
+
+// ---------- ADR 0458: expected_prefix_not_in negation ----------
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_not_in_excludes_entries_with_listed_zone() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        // reject with cluster-a allow-list.
+        // Should be excluded by not_in=cluster-a.
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+        ]),
+        // reject with cluster-b allow-list.
+        // Not in exclusion → kept.
+        sample_entry_with_expected_prefixes(2, "spiffe_rejected", &[
+            "spiffe://cluster-b.local/",
+        ]),
+        // reject with multi-zone (includes a).
+        // Should also be excluded.
+        sample_entry_with_expected_prefixes(3, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+            "spiffe://cluster-b.local/",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_not_in=spiffe%3A%2F%2Fcluster-a.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "both cluster-a entries excluded; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_not_in_preserves_non_spiffe_entries() {
+    // Absence-is-pass matches ADR 0432/0437/
+    // 0439/0444/0450 negations.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+        ]),
+        sample_entry_as(2, "execute_rows", "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_not_in=spiffe%3A%2F%2Fcluster-a.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "execute_rows passes the negation; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_expected_prefix_not_in_csv_union_excludes_either() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_expected_prefixes(1, "spiffe_rejected", &[
+            "spiffe://cluster-a.local/",
+        ]),
+        sample_entry_with_expected_prefixes(2, "spiffe_rejected", &[
+            "spiffe://cluster-b.local/",
+        ]),
+        sample_entry_with_expected_prefixes(3, "spiffe_rejected", &[
+            "spiffe://cluster-c.local/",
+        ]),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&expected_prefix_not_in=spiffe%3A%2F%2Fcluster-a.local%2F%2Cspiffe%3A%2F%2Fcluster-b.local%2F")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![3],
+        "CSV union negation excludes both a and b entries; got {ts:?}");
+}
