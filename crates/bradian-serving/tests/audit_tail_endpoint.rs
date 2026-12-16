@@ -2729,3 +2729,81 @@ async fn audit_tail_cancel_cause_in_single_value_works() {
     assert_eq!(ts, vec![1],
         "single-cause narrow; got {ts:?}");
 }
+
+// ---------- ADR 0467: cancel_cause_not_in negation ----------
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_not_in_excludes_listed_causes() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_with_cancel_cause(2, "session_cancel", Some("client")),
+        sample_entry_with_cancel_cause(3, "session_cancel", Some("admin")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_not_in=deadline%2Cadmin")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "deadline + admin excluded; client remains; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_not_in_preserves_non_cancellation_entries() {
+    // Absence-is-pass: execute_rows (no
+    // cancel_cause) passes the negation.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_as(2, "execute_rows", "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_not_in=deadline")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "execute_rows passes negation (absence-is-pass); got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_in_and_not_in_compose_as_and() {
+    // Composition witness: cancel_cause_in with
+    // cancel_cause_not_in applied as AND.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_with_cancel_cause(2, "session_cancel", Some("client")),
+        sample_entry_with_cancel_cause(3, "session_cancel", Some("admin")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_in=deadline%2Cclient&cancel_cause_not_in=client")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "in=[deadline,client] AND not_in=[client] → only deadline; got {ts:?}");
+}

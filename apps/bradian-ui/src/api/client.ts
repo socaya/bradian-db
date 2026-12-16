@@ -226,6 +226,11 @@ export const api = {
       /// admin-aborted queries without
       /// regexing detail.
       cancel_cause_in?: string;
+      /// ADR 0467 — symmetric negation.
+      /// Excludes entries whose
+      /// cancel_cause is in the listed
+      /// set. Non-cancellation entries pass.
+      cancel_cause_not_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -259,6 +264,7 @@ export const api = {
     if (filters.expected_prefix_in) params.set('expected_prefix_in', filters.expected_prefix_in);
     if (filters.expected_prefix_not_in) params.set('expected_prefix_not_in', filters.expected_prefix_not_in);
     if (filters.cancel_cause_in) params.set('cancel_cause_in', filters.cancel_cause_in);
+    if (filters.cancel_cause_not_in) params.set('cancel_cause_not_in', filters.cancel_cause_not_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
