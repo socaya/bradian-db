@@ -2904,3 +2904,117 @@ async fn spiffe_allow_list_empty_counter_zero_when_flag_off() {
         "flag-off dormant: counter stays at 0; body=\n{body}");
     assert!(body.contains("bradian_spiffe_rejected_total 0"));
 }
+
+// ---------- ADR 0465: spiffe_rejected_strict_total sub-counter ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_strict_counter_bumps_on_strict_mode_reject() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    let token = admin_token();
+    let app = router(state);
+    for _ in 0..3 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert",
+                    r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rejected_strict_total 3"),
+        "strict sub-counter at 3; body=\n{body}");
+    assert!(body.contains("bradian_spiffe_rejected_total 3"),
+        "aggregate at 3; body=\n{body}");
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 0"),
+        "empty unchanged; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_strict_counter_zero_on_fail_closed_empty() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.set_require_spiffe_allow_list(true);
+    let token = admin_token();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rejected_strict_total 0"),
+        "strict unchanged on empty path; body=\n{body}");
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 1"));
+    assert!(body.contains("bradian_spiffe_rejected_total 1"),
+        "aggregate bumps on either cause; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_rejected_partition_invariant_holds() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.set_require_spiffe_allow_list(true);
+    let token = admin_token();
+    let app = router(state.clone());
+    for _ in 0..2 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert",
+                    r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    state.clear_spiffe_trust_domain();
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_rejected_strict_total 2"));
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 1"));
+    assert!(body.contains("bradian_spiffe_rejected_total 3"),
+        "strict(2) + empty(1) = aggregate(3) invariant; body=\n{body}");
+}

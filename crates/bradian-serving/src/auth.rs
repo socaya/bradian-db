@@ -282,7 +282,14 @@ pub async fn require_bootstrap_admin(
                                     // Prometheus counter
                                     // before writing audit
                                     // + returning 403.
+                                    // ADR 0465 — also bump the
+                                    // strict-mode sub-counter
+                                    // so operators see the
+                                    // partition
+                                    // strict + empty = aggregate.
                                     state.spiffe_rejected_total
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    state.spiffe_rejected_strict_total
                                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     // ADR 0423 — preserve a
                                     // server-side trace of

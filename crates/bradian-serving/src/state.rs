@@ -232,6 +232,14 @@ pub struct ServerState {
     /// `bradian_spiffe_rejected_total`
     /// continues to count both.
     pub spiffe_allow_list_empty_total: std::sync::atomic::AtomicU64,
+    /// ADR 0465 — bumps each time the ADR
+    /// 0422 strict-mode branch rejects (URI
+    /// forwarded, allow-list configured, no
+    /// prefix matched). Completes the
+    /// rejection-cause partition with
+    /// ADR 0464:
+    /// strict + empty = aggregate.
+    pub spiffe_rejected_strict_total: std::sync::atomic::AtomicU64,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -357,6 +365,7 @@ impl ServerState {
             spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64::new(0),
             require_spiffe_allow_list: RwLock::new(false),
             spiffe_allow_list_empty_total: std::sync::atomic::AtomicU64::new(0),
+            spiffe_rejected_strict_total: std::sync::atomic::AtomicU64::new(0),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }

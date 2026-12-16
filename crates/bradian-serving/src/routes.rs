@@ -168,6 +168,15 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_spiffe_allow_list_empty_total ADR 0463 fail-closed rejections (URI forwarded, allow-list empty); slice of _rejected_total\n\
          # TYPE bradian_spiffe_allow_list_empty_total counter\n\
          bradian_spiffe_allow_list_empty_total {spiffe_empty}\n"));
+    // ADR 0465 — strict-mode slice of
+    // spiffe_rejected_total. Completes the
+    // partition: strict + empty = aggregate.
+    let spiffe_strict = state.spiffe_rejected_strict_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_spiffe_rejected_strict_total ADR 0422 strict-mode rejections (URI didn't match configured allow-list); slice of _rejected_total\n\
+         # TYPE bradian_spiffe_rejected_strict_total counter\n\
+         bradian_spiffe_rejected_strict_total {spiffe_strict}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],
