@@ -116,6 +116,12 @@ export const api = {
     filters: {
       principal?: string;
       action?: string;
+      /// ADR 0468 — comma-separated action
+      /// union (e.g. "spiffe_rejected,
+      /// spiffe_suppressed"). Preserves
+      /// single-value `action` for one-shot
+      /// queries.
+      action_in?: string;
       since_ms?: number;
       before_ms?: number;
       after_ms?: number;
@@ -237,6 +243,7 @@ export const api = {
     params.set('limit', String(Math.max(1, Math.min(1000, limit))));
     if (filters.principal) params.set('principal', filters.principal);
     if (filters.action) params.set('action', filters.action);
+    if (filters.action_in) params.set('action_in', filters.action_in);
     if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
     if (filters.before_ms !== undefined) params.set('before_ms', String(filters.before_ms));
     if (filters.after_ms !== undefined) params.set('after_ms', String(filters.after_ms));

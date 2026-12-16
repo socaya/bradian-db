@@ -2807,3 +2807,79 @@ async fn audit_tail_cancel_cause_in_and_not_in_compose_as_and() {
     assert_eq!(ts, vec![1],
         "in=[deadline,client] AND not_in=[client] → only deadline; got {ts:?}");
 }
+
+// ---------- ADR 0468: action_in CSV multi-value filter ----------
+
+#[tokio::test]
+async fn audit_tail_action_in_matches_union_of_actions() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+        sample_entry(3, "spiffe_suppressed"),
+        sample_entry(4, "session_cancel"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action_in=spiffe_rejected%2Cspiffe_suppressed")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2, 3],
+        "action_in picks both SPIFFE actions; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_action_in_single_value_works() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action_in=execute_rows")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}
+
+#[tokio::test]
+async fn audit_tail_action_in_composes_with_exact_action() {
+    // When both action AND action_in are set,
+    // they compose as AND. A contradictory pair
+    // (action=A AND action_in=B,C) returns empty.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action=execute_rows&action_in=spiffe_rejected")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, Vec::<i64>::new(),
+        "contradictory action+action_in returns empty (AND composition witness); got {ts:?}");
+}

@@ -198,6 +198,15 @@ pub struct AuditTailParams {
     /// ADR 0388 — exact-match action filter
     /// (`execute_rows`, `session_cancel`, etc.).
     pub action: Option<String>,
+    /// ADR 0468 — comma-separated action
+    /// union. Lets operators pull all
+    /// SPIFFE audit entries at once
+    /// (`action_in=spiffe_rejected,spiffe_suppressed`)
+    /// or every cancellation
+    /// (`action_in=session_cancel,execute_error`).
+    /// Preserves the ADR 0388 exact-match
+    /// `action` for single-value queries.
+    pub action_in: Option<String>,
     /// ADR 0388 — keep only entries whose
     /// `timestamp_ms >= since_ms`.
     pub since_ms: Option<i64>,
@@ -543,6 +552,11 @@ async fn audit_tail(
     let filters = AuditTailFilters {
         principal: params.principal,
         action:    params.action,
+        action_in: params.action_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
         since_ms:  params.since_ms,
         before_ms: params.before_ms,
         after_ms:  params.after_ms,
@@ -663,6 +677,8 @@ async fn audit_tail(
 struct AuditTailFilters {
     principal: Option<String>,
     action:    Option<String>,
+    /// ADR 0468 — pre-parsed action union set.
+    action_in: Option<Vec<String>>,
     since_ms:  Option<i64>,
     before_ms: Option<i64>,
     after_ms:  Option<i64>,
@@ -758,6 +774,12 @@ impl AuditTailFilters {
         }
         if let Some(a) = &self.action {
             if &entry.action != a { return false; }
+        }
+        if let Some(set) = &self.action_in {
+            // ADR 0468 — entry passes iff its
+            // action is byte-exactly in the
+            // configured set.
+            if !set.iter().any(|v| v == &entry.action) { return false; }
         }
         if let Some(t) = self.since_ms {
             if entry.timestamp_ms < t { return false; }
