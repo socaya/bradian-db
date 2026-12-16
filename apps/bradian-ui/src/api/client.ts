@@ -122,6 +122,10 @@ export const api = {
       /// single-value `action` for one-shot
       /// queries.
       action_in?: string;
+      /// ADR 0469 — symmetric negation.
+      /// Excludes entries whose action is
+      /// in the listed set.
+      action_not_in?: string;
       since_ms?: number;
       before_ms?: number;
       after_ms?: number;
@@ -244,6 +248,7 @@ export const api = {
     if (filters.principal) params.set('principal', filters.principal);
     if (filters.action) params.set('action', filters.action);
     if (filters.action_in) params.set('action_in', filters.action_in);
+    if (filters.action_not_in) params.set('action_not_in', filters.action_not_in);
     if (filters.since_ms !== undefined) params.set('since_ms', String(filters.since_ms));
     if (filters.before_ms !== undefined) params.set('before_ms', String(filters.before_ms));
     if (filters.after_ms !== undefined) params.set('after_ms', String(filters.after_ms));

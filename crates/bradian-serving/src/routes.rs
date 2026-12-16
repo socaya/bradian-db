@@ -207,6 +207,14 @@ pub struct AuditTailParams {
     /// Preserves the ADR 0388 exact-match
     /// `action` for single-value queries.
     pub action_in: Option<String>,
+    /// ADR 0469 — symmetric negation of
+    /// `action_in`. EXCLUDES entries whose
+    /// action is in the configured set.
+    /// Every entry has an action field, so
+    /// there's no absence-is-pass case —
+    /// the filter either matches and
+    /// excludes, or doesn't match and keeps.
+    pub action_not_in: Option<String>,
     /// ADR 0388 — keep only entries whose
     /// `timestamp_ms >= since_ms`.
     pub since_ms: Option<i64>,
@@ -557,6 +565,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        action_not_in: params.action_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
         since_ms:  params.since_ms,
         before_ms: params.before_ms,
         after_ms:  params.after_ms,
@@ -678,7 +691,9 @@ struct AuditTailFilters {
     principal: Option<String>,
     action:    Option<String>,
     /// ADR 0468 — pre-parsed action union set.
-    action_in: Option<Vec<String>>,
+    action_in:     Option<Vec<String>>,
+    /// ADR 0469 — pre-parsed action negation set.
+    action_not_in: Option<Vec<String>>,
     since_ms:  Option<i64>,
     before_ms: Option<i64>,
     after_ms:  Option<i64>,
@@ -780,6 +795,11 @@ impl AuditTailFilters {
             // action is byte-exactly in the
             // configured set.
             if !set.iter().any(|v| v == &entry.action) { return false; }
+        }
+        if let Some(set) = &self.action_not_in {
+            // ADR 0469 — EXCLUDE if action is
+            // byte-exactly in the configured set.
+            if set.iter().any(|v| v == &entry.action) { return false; }
         }
         if let Some(t) = self.since_ms {
             if entry.timestamp_ms < t { return false; }

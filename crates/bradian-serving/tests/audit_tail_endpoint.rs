@@ -2883,3 +2883,80 @@ async fn audit_tail_action_in_composes_with_exact_action() {
     assert_eq!(ts, Vec::<i64>::new(),
         "contradictory action+action_in returns empty (AND composition witness); got {ts:?}");
 }
+
+// ---------- ADR 0469: action_not_in CSV negation ----------
+
+#[tokio::test]
+async fn audit_tail_action_not_in_excludes_listed_actions() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+        sample_entry(3, "spiffe_suppressed"),
+        sample_entry(4, "session_cancel"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action_not_in=spiffe_rejected%2Cspiffe_suppressed")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 4],
+        "SPIFFE actions excluded; execute + session_cancel remain; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_action_in_and_not_in_compose_as_set_difference() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+        sample_entry(3, "spiffe_suppressed"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // in={spiffe_rejected, spiffe_suppressed} AND
+    // not_in={spiffe_suppressed} → only
+    // spiffe_rejected.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action_in=spiffe_rejected%2Cspiffe_suppressed&action_not_in=spiffe_suppressed")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2],
+        "set difference: SPIFFE minus suppressed; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_action_not_in_single_value_works() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+        sample_entry(2, "spiffe_rejected"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&action_not_in=execute_rows")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2]);
+}
