@@ -2695,3 +2695,107 @@ fn clear_spiffe_trust_domain_returns_false_when_already_empty() {
     assert!(state.clear_spiffe_trust_domain(), "cleared primary");
     assert!(!state.clear_spiffe_trust_domain(), "idempotent");
 }
+
+// ---------- ADR 0463: fail-closed empty-allow-list opt-in ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn require_spiffe_allow_list_rejects_when_empty_and_uri_forwarded() {
+    // Flag ON + no allow-list + request carries
+    // a SPIFFE URI → 403 with ADR 0463 code.
+    let (state, audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.set_require_spiffe_allow_list(true);
+    // No attach_spiffe_trust_domain, no extras.
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(r.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["code"], "spiffe_allow_list_empty",
+        "ADR 0463 code shape; got {v:?}");
+    let entries = read_audit_lines(&audit_path);
+    assert!(entries.iter().any(|e| e["action"] == "spiffe_rejected"),
+        "spiffe_rejected audit still fires on fail-closed empty");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn require_spiffe_allow_list_default_off_leaves_dormant_behaviour() {
+    // Flag OFF (default) + no allow-list + SPIFFE
+    // URI → request passes (ADR 0462 dormant
+    // semantics; backward-compat witness).
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    // Flag not set.
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK,
+        "default off: dormant gate passes; got {}", r.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn require_spiffe_allow_list_ignores_requests_without_forwarded_uri() {
+    // Flag ON + no allow-list + request WITHOUT
+    // a forwarded URI → bearer-only identity;
+    // request passes. The flag only triggers on
+    // SPIFFE-shaped traffic.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.set_require_spiffe_allow_list(true);
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            // No x-forwarded-client-cert — bearer only.
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK,
+        "bearer-only path unaffected by ADR 0463 flag; got {}", r.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn require_spiffe_allow_list_no_op_when_allow_list_configured() {
+    // Flag ON + primary set + matching URI →
+    // request passes normally. Flag is a no-op
+    // when allow-list exists.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_require_spiffe_allow_list(true);
+    let app = router(state);
+    let r = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK,
+        "flag no-op when allow-list configured; got {}", r.status());
+}

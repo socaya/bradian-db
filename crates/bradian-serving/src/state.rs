@@ -207,6 +207,21 @@ pub struct ServerState {
     /// is active AND a secondary SAN ever
     /// wins over the primary.
     pub spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64,
+    /// ADR 0463 — opt-in fail-closed flag for
+    /// the "gate dormant" case left open by
+    /// ADR 0462. When `true` AND the request
+    /// carries a forwarded URI AND no
+    /// allow-list is configured (primary
+    /// cleared + no extras), reject with
+    /// 403. Default `false` preserves ADR
+    /// 0462's "dormant = every URI passes"
+    /// semantics; security-sensitive
+    /// deployments flip this flag to require
+    /// explicit allow-list configuration.
+    /// A request with NO forwarded URI is
+    /// unaffected (bearer + role already
+    /// gated by ADR 0440/0441).
+    pub require_spiffe_allow_list: RwLock<bool>,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -330,6 +345,7 @@ impl ServerState {
             bearer_unauthorized_missing_total: std::sync::atomic::AtomicU64::new(0),
             bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64::new(0),
+            require_spiffe_allow_list: RwLock::new(false),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -393,12 +409,25 @@ impl ServerState {
     /// With NO extras either, the gate
     /// becomes dormant (every SPIFFE URI
     /// passes — equivalent to never having
-    /// configured a trust domain).
+    /// configured a trust domain). ADR
+    /// 0463 opt-in flips this to
+    /// fail-closed.
     pub fn clear_spiffe_trust_domain(&self) -> bool {
         let mut slot = self.trusted_spiffe_trust_domain.write();
         let had = slot.is_some();
         *slot = None;
         had
+    }
+
+    /// ADR 0463 — set the fail-closed flag.
+    /// When `true` and no allow-list is
+    /// configured, requests carrying a
+    /// forwarded SPIFFE URI get a 403
+    /// (same code shape as ADR 0426/0455).
+    /// Default `false` preserves ADR 0462
+    /// dormant behaviour.
+    pub fn set_require_spiffe_allow_list(&self, on: bool) {
+        *self.require_spiffe_allow_list.write() = on;
     }
 
     /// ADR 0421 — install the nginx-style

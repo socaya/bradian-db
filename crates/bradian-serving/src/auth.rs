@@ -189,6 +189,53 @@ pub async fn require_bootstrap_admin(
                     for extra in state.extra_spiffe_trust_domains.read().iter() {
                         expected_prefixes.push(format!("spiffe://{extra}/"));
                     }
+                    // ADR 0463 — fail-closed on
+                    // empty allow-list when the
+                    // opt-in flag is set and the
+                    // request carries a forwarded
+                    // URI. Rejects before the gate
+                    // even considers matching.
+                    if expected_prefixes.is_empty()
+                        && *state.require_spiffe_allow_list.read()
+                        && d.uri.is_some()
+                    {
+                        state.spiffe_rejected_total
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(log) = state.audit.read().clone() {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|dur| dur.as_millis() as i64).unwrap_or(0);
+                            let _ = log.record(&bradian_security::AuditEntry {
+                                timestamp_ms: now_ms,
+                                principal_id: d.cn.clone(),
+                                action: "spiffe_rejected".into(),
+                                target: "trust-domain".into(),
+                                plan_fingerprint: None,
+                                detail: Some("empty allow-list (ADR 0463 fail-closed)".into()),
+                                duration_ms: None,
+                                duration_us: None,
+                                rows_returned: None,
+                                affected_rows: None,
+                                bytes_emitted: None,
+                                bytes_by_type: None,
+                                cells_by_type: None,
+                                deadline_ms: None,
+                                cancel_cause: Some("spiffe_mismatch".into()),
+                                phase_engine_us: None,
+                                principal_ou: d.ou.clone(),
+                                principal_ou_all: d.ou_all.clone(),
+                                principal_uri: None,
+                                principal_sans: Vec::new(),
+                                expected_prefixes: Vec::new(),
+                            });
+                        }
+                        return Err(crate::error::ApiErrorResponse {
+                            status: StatusCode::FORBIDDEN,
+                            body: crate::error::ApiError::new(
+                                "spiffe_allow_list_empty",
+                                "SPIFFE URI forwarded but no trust-domain allow-list configured"),
+                        }.into_response());
+                    }
                     if !expected_prefixes.is_empty() {
                         if let Some(uri) = &d.uri {
                             // ADR 0454 — union of primary
