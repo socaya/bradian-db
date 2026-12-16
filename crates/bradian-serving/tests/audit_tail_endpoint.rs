@@ -2645,3 +2645,87 @@ async fn audit_tail_expected_prefix_not_in_csv_union_excludes_either() {
     assert_eq!(ts, vec![3],
         "CSV union negation excludes both a and b entries; got {ts:?}");
 }
+
+// ---------- ADR 0466: cancel_cause_in filter ----------
+
+fn sample_entry_with_cancel_cause(ts: i64, action: &str, cause: Option<&str>) -> AuditEntry {
+    let mut e = sample_entry_as(ts, action, "alice");
+    e.cancel_cause = cause.map(String::from);
+    e
+}
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_in_matches_listed_causes() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_with_cancel_cause(2, "session_cancel", Some("client")),
+        sample_entry_with_cancel_cause(3, "session_cancel", Some("admin")),
+        sample_entry_as(4, "execute_rows", "alice"),  // no cancel_cause
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_in=deadline%2Cclient")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 2],
+        "deadline + client match; admin + execute_rows excluded; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_in_excludes_entries_without_cancel_cause() {
+    // Positive filter: entries without
+    // cancel_cause (every non-cancellation
+    // path) fail.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_as(2, "execute_rows", "alice"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_in=deadline")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "execute_rows (no cancel_cause) can't match; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_cancel_cause_in_single_value_works() {
+    // One-element CSV == filter to that cause.
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_with_cancel_cause(1, "session_cancel", Some("deadline")),
+        sample_entry_with_cancel_cause(2, "session_cancel", Some("client")),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&cancel_cause_in=deadline")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1],
+        "single-cause narrow; got {ts:?}");
+}

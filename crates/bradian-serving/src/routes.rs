@@ -406,6 +406,18 @@ pub struct AuditTailParams {
     /// pass, matching ADR 0432 / 0437 /
     /// 0439 / 0444 / 0450 negations).
     pub expected_prefix_not_in: Option<String>,
+    /// ADR 0466 — comma-separated set of
+    /// `cancel_cause` values (ADR 0359
+    /// attribution field). Entry passes
+    /// iff its `cancel_cause` is present
+    /// and byte-exactly equal to one of
+    /// the listed values. Lets operators
+    /// pull all deadline-cancelled queries
+    /// (`cancel_cause_in=deadline`) or all
+    /// client-aborted ones
+    /// (`cancel_cause_in=client,admin`)
+    /// without regexing `detail`.
+    pub cancel_cause_in: Option<String>,
 }
 
 /// ADR 0387 — response body: ordered oldest→newest
@@ -605,6 +617,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        cancel_cause_in: params.cancel_cause_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
     };
     // ADR 0397 + 0401 — forward paging (either
     // after_ms or after cursor) keeps the FIRST
@@ -684,6 +701,8 @@ struct AuditTailFilters {
     expected_prefix_in:     Option<Vec<String>>,
     /// ADR 0458 — pre-parsed allow-list negation set.
     expected_prefix_not_in: Option<Vec<String>>,
+    /// ADR 0466 — pre-parsed cancel_cause set.
+    cancel_cause_in:        Option<Vec<String>>,
 }
 
 /// ADR 0401 — opaque pagination cursor. Encoded
@@ -886,6 +905,18 @@ impl AuditTailFilters {
             let hit = entry.expected_prefixes.iter()
                 .any(|p| set.iter().any(|v| v.as_str() == p.as_str()));
             if hit { return false; }
+        }
+        if let Some(set) = &self.cancel_cause_in {
+            // ADR 0466 — entry passes iff its
+            // cancel_cause (ADR 0359) is present
+            // AND in the configured set. Entries
+            // with no cancel_cause (every non-
+            // cancellation path) FAIL (positive
+            // filter requires a hit).
+            match entry.cancel_cause.as_deref() {
+                Some(cc) if set.iter().any(|v| v.as_str() == cc) => {}
+                _ => return false,
+            }
         }
         true
     }

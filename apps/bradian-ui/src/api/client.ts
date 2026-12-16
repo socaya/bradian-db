@@ -220,6 +220,12 @@ export const api = {
       /// contains ANY listed value.
       /// Non-SPIFFE entries pass.
       expected_prefix_not_in?: string;
+      /// ADR 0466 — CSV of cancel_cause
+      /// values (ADR 0359). Pulls all
+      /// deadline-cancelled, client-aborted,
+      /// admin-aborted queries without
+      /// regexing detail.
+      cancel_cause_in?: string;
     } = {},
   ) => {
     const params = new URLSearchParams();
@@ -252,6 +258,7 @@ export const api = {
     if (filters.uri_any_eq_not_in) params.set('uri_any_eq_not_in', filters.uri_any_eq_not_in);
     if (filters.expected_prefix_in) params.set('expected_prefix_in', filters.expected_prefix_in);
     if (filters.expected_prefix_not_in) params.set('expected_prefix_not_in', filters.expected_prefix_not_in);
+    if (filters.cancel_cause_in) params.set('cancel_cause_in', filters.cancel_cause_in);
     return request<AuditTailResponse>(`/api/analytics/v1/audit/tail?${params.toString()}`);
   },
 };
