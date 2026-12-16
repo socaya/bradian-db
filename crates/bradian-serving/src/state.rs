@@ -222,6 +222,16 @@ pub struct ServerState {
     /// unaffected (bearer + role already
     /// gated by ADR 0440/0441).
     pub require_spiffe_allow_list: RwLock<bool>,
+    /// ADR 0464 — bumps each time ADR 0463
+    /// fail-closed fires (URI forwarded,
+    /// allow-list empty). Dedicated metric so
+    /// operators triaging 403s can
+    /// distinguish misconfiguration (empty
+    /// allow-list) from potential attack
+    /// (URI didn't match). Aggregate
+    /// `bradian_spiffe_rejected_total`
+    /// continues to count both.
+    pub spiffe_allow_list_empty_total: std::sync::atomic::AtomicU64,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -346,6 +356,7 @@ impl ServerState {
             bearer_unauthorized_invalid_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_rewrote_principal_uri_total: std::sync::atomic::AtomicU64::new(0),
             require_spiffe_allow_list: RwLock::new(false),
+            spiffe_allow_list_empty_total: std::sync::atomic::AtomicU64::new(0),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }

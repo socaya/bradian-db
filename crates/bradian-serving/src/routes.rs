@@ -159,6 +159,15 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_spiffe_rewrote_principal_uri_total ADR 0453 match-any fallback rewrites of principal_uri from primary to secondary SAN\n\
          # TYPE bradian_spiffe_rewrote_principal_uri_total counter\n\
          bradian_spiffe_rewrote_principal_uri_total {spiffe_rewrote}\n"));
+    // ADR 0464 — slice of spiffe_rejected_total:
+    // 403s specifically for ADR 0463 fail-closed
+    // empty allow-list.
+    let spiffe_empty = state.spiffe_allow_list_empty_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_spiffe_allow_list_empty_total ADR 0463 fail-closed rejections (URI forwarded, allow-list empty); slice of _rejected_total\n\
+         # TYPE bradian_spiffe_allow_list_empty_total counter\n\
+         bradian_spiffe_allow_list_empty_total {spiffe_empty}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],

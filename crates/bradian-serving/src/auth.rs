@@ -199,7 +199,11 @@ pub async fn require_bootstrap_admin(
                         && *state.require_spiffe_allow_list.read()
                         && d.uri.is_some()
                     {
+                        // ADR 0424 aggregate + ADR
+                        // 0464 dedicated sub-counter.
                         state.spiffe_rejected_total
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        state.spiffe_allow_list_empty_total
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Some(log) = state.audit.read().clone() {
                             let now_ms = std::time::SystemTime::now()

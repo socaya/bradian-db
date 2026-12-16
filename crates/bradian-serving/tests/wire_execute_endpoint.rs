@@ -2799,3 +2799,108 @@ async fn require_spiffe_allow_list_no_op_when_allow_list_configured() {
     assert_eq!(r.status(), StatusCode::OK,
         "flag no-op when allow-list configured; got {}", r.status());
 }
+
+// ---------- ADR 0464: spiffe_allow_list_empty_total sub-counter ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_allow_list_empty_counter_bumps_on_fail_closed() {
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.set_require_spiffe_allow_list(true);
+    let token = admin_token();
+    let app = router(state);
+    // Fire 2 fail-closed rejects.
+    for _ in 0..2 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/wire/v1/execute")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-forwarded-client-cert",
+                    r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+                .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+                .unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    // Dedicated sub-counter at 2.
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 2"),
+        "dedicated counter at 2; body=\n{body}");
+    // Aggregate also at 2 (invariant: empty <=
+    // rejected_total).
+    assert!(body.contains("bradian_spiffe_rejected_total 2"),
+        "aggregate still bumps; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_allow_list_empty_counter_zero_when_allow_list_configured() {
+    // Flag ON + allow-list set + mismatching URI
+    // → normal strict-mode reject fires, NOT the
+    // ADR 0463 empty path. empty counter stays 0,
+    // aggregate bumps.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    state.attach_spiffe_trust_domain("cluster.local");
+    state.set_reject_on_spiffe_mismatch(true);
+    state.set_require_spiffe_allow_list(true);
+    let token = admin_token();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=mal";URI=spiffe://evil.example/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 0"),
+        "empty counter untouched on normal reject; body=\n{body}");
+    assert!(body.contains("bradian_spiffe_rejected_total 1"),
+        "aggregate bumps on normal reject; body=\n{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spiffe_allow_list_empty_counter_zero_when_flag_off() {
+    // Flag OFF (default) + empty + URI → dormant
+    // pass; no counter bumps.
+    let (state, _audit_path, _dir) = make_state_with_sql();
+    state.attach_xfcc_header("x-forwarded-client-cert");
+    // No flag.
+    let token = admin_token();
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/wire/v1/execute")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-client-cert",
+                r#"Hash=aa;Subject="CN=alice";URI=spiffe://cluster.local/sa/alice"#)
+            .body(axum::body::Body::from(r#"{"sql":"SELECT 1"}"#.to_string()))
+            .unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_spiffe_allow_list_empty_total 0"),
+        "flag-off dormant: counter stays at 0; body=\n{body}");
+    assert!(body.contains("bradian_spiffe_rejected_total 0"));
+}
