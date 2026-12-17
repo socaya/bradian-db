@@ -2960,3 +2960,78 @@ async fn audit_tail_action_not_in_single_value_works() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![2]);
 }
+
+// ---------- ADR 0470: principal_in CSV multi-value filter ----------
+
+#[tokio::test]
+async fn audit_tail_principal_in_matches_union() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+        sample_entry_as(3, "execute_rows", "carol"),
+        sample_entry_as(4, "execute_rows", "dave"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal_in=alice%2Ccarol")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "alice + carol match; bob + dave excluded; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_principal_in_single_value_works() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal_in=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}
+
+#[tokio::test]
+async fn audit_tail_principal_in_composes_with_exact_principal() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // exact-match principal=alice AND
+    // principal_in=bob → empty (AND
+    // composition witness).
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=alice&principal_in=bob")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, Vec::<i64>::new());
+}

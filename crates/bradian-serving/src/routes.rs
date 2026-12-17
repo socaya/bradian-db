@@ -195,6 +195,14 @@ pub struct AuditTailParams {
     pub limit: Option<usize>,
     /// ADR 0388 — exact-match principal filter.
     pub principal: Option<String>,
+    /// ADR 0470 — comma-separated principal
+    /// union. Lets operators pull activity
+    /// for a short list of identities
+    /// (`principal_in=alice,bob,carol`)
+    /// without multiple tail calls.
+    /// Preserves single-value `principal`
+    /// for one-shot queries.
+    pub principal_in: Option<String>,
     /// ADR 0388 — exact-match action filter
     /// (`execute_rows`, `session_cancel`, etc.).
     pub action: Option<String>,
@@ -559,6 +567,11 @@ async fn audit_tail(
     // the tail helper applies to each parsed entry.
     let filters = AuditTailFilters {
         principal: params.principal,
+        principal_in: params.principal_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
         action:    params.action,
         action_in: params.action_in.map(|csv| csv.split(',')
             .map(|s| s.trim().to_string())
@@ -688,8 +701,10 @@ async fn audit_tail(
 /// identical to the ADR 0387 shape.
 #[derive(Debug, Default)]
 struct AuditTailFilters {
-    principal: Option<String>,
-    action:    Option<String>,
+    principal:    Option<String>,
+    /// ADR 0470 — pre-parsed principal union set.
+    principal_in: Option<Vec<String>>,
+    action:       Option<String>,
     /// ADR 0468 — pre-parsed action union set.
     action_in:     Option<Vec<String>>,
     /// ADR 0469 — pre-parsed action negation set.
@@ -786,6 +801,12 @@ impl AuditTailFilters {
     fn matches(&self, entry: &bradian_security::AuditEntry, offset: u64) -> bool {
         if let Some(p) = &self.principal {
             if &entry.principal_id != p { return false; }
+        }
+        if let Some(set) = &self.principal_in {
+            // ADR 0470 — entry passes iff
+            // principal_id is byte-exactly in
+            // the configured set.
+            if !set.iter().any(|v| v == &entry.principal_id) { return false; }
         }
         if let Some(a) = &self.action {
             if &entry.action != a { return false; }
