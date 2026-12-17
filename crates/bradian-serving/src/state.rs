@@ -41,6 +41,16 @@ pub struct ServerState {
     /// by the wire handler and rotated by operator
     /// tooling; the HTTP endpoint is read-only.
     pub audit_log_path: RwLock<Option<std::path::PathBuf>>,
+    /// ADR 0475 — runtime-tunable ceiling
+    /// for `/audit/tail?limit=N`. ADR 0387
+    /// hardcoded 1000; operators with large
+    /// audit logs (SIEM backfill, dashboard
+    /// seed loads) want to raise it; memory-
+    /// constrained operators want to lower
+    /// it. Defaults to 1000 (unchanged
+    /// behaviour). Values < 1 are clamped
+    /// back to 1 at setter time.
+    pub audit_tail_limit_max: std::sync::atomic::AtomicUsize,
     /// ADR 0393 — optional reference to a shared
     /// `SqlEngine` so the Studio's HTTP SQL bridge can
     /// route ad-hoc Bradian SQL through the same engine
@@ -347,6 +357,7 @@ impl ServerState {
             metrics: bradian_relational::metrics::MetricsRegistry::new(),
             wire_server: RwLock::new(None),
             audit_log_path: RwLock::new(None),
+            audit_tail_limit_max: std::sync::atomic::AtomicUsize::new(1000),
             sql_engine: RwLock::new(None),
             audit: RwLock::new(None),
             memory_pressure: RwLock::new(None),
@@ -437,6 +448,21 @@ impl ServerState {
         let had = slot.is_some();
         *slot = None;
         had
+    }
+
+    /// ADR 0475 — read the current
+    /// `/audit/tail` limit cap.
+    pub fn audit_tail_limit_max(&self) -> usize {
+        self.audit_tail_limit_max.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// ADR 0475 — raise or lower the
+    /// `/audit/tail?limit=N` ceiling at
+    /// runtime. Values below 1 clamp to 1
+    /// (the minimum any sensible tail would
+    /// return).
+    pub fn set_audit_tail_limit_max(&self, cap: usize) {
+        self.audit_tail_limit_max.store(cap.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// ADR 0463 — set the fail-closed flag.

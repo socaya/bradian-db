@@ -3224,3 +3224,89 @@ async fn audit_tail_malformed_query_400_body_is_typed_json() {
         .expect("ADR 0473: every query-parse 400 is JSON");
     assert_eq!(v["code"], "bad_request");
 }
+
+// ---------- ADR 0475: runtime-tunable /audit/tail limit cap ----------
+
+#[tokio::test]
+async fn audit_tail_default_cap_is_1000() {
+    // Backward-compat witness: without the
+    // setter being called, limit=5000 clamps
+    // to 1000 and returns everything.
+    let state = make_state();
+    let entries: Vec<_> = (1..=1200)
+        .map(|i| sample_entry(i, "execute_rows"))
+        .collect();
+    state.attach_audit_log_path(seed_audit_log(&entries));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=5000")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap();
+    let returned = v["entries"].as_array().unwrap().len();
+    assert_eq!(returned, 1000,
+        "default cap is 1000; got {returned}");
+}
+
+#[tokio::test]
+async fn audit_tail_raised_cap_returns_more_entries() {
+    let state = make_state();
+    let entries: Vec<_> = (1..=2500)
+        .map(|i| sample_entry(i, "execute_rows"))
+        .collect();
+    state.attach_audit_log_path(seed_audit_log(&entries));
+    state.set_audit_tail_limit_max(2000);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=5000")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap();
+    let returned = v["entries"].as_array().unwrap().len();
+    assert_eq!(returned, 2000,
+        "cap raised to 2000; got {returned}");
+}
+
+#[tokio::test]
+async fn audit_tail_lowered_cap_returns_fewer() {
+    let state = make_state();
+    let entries: Vec<_> = (1..=500)
+        .map(|i| sample_entry(i, "execute_rows"))
+        .collect();
+    state.attach_audit_log_path(seed_audit_log(&entries));
+    state.set_audit_tail_limit_max(50);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=1000")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap();
+    let returned = v["entries"].as_array().unwrap().len();
+    assert_eq!(returned, 50,
+        "cap lowered to 50; got {returned}");
+}
+
+#[test]
+fn audit_tail_limit_cap_clamps_below_1_to_1() {
+    use bradian_serving::{AnalyticsEngine, ServerState};
+    use bradian_catalog::Catalog;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    let anadir = tempdir().unwrap();
+    let engine = Arc::new(AnalyticsEngine::new(
+        anadir.path().to_path_buf(), Arc::new(Catalog::new())));
+    std::mem::forget(anadir);
+    let state = ServerState::new(engine);
+    state.set_audit_tail_limit_max(0);
+    assert_eq!(state.audit_tail_limit_max(), 1, "0 clamps to 1");
+}

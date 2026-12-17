@@ -574,7 +574,14 @@ async fn audit_tail(
     State(state): State<SharedState>,
     TypedQuery(params): TypedQuery<AuditTailParams>,
 ) -> Result<Json<AuditTailResponse>, ApiErrorResponse> {
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
+    // ADR 0475 — the cap used to be hardcoded
+    // to 1000; now it's a runtime-tunable
+    // setting on ServerState (default 1000 for
+    // backward-compat). Operators with large
+    // audit logs can raise it; operators with
+    // tight memory can lower it.
+    let limit_cap = state.audit_tail_limit_max();
+    let limit = params.limit.unwrap_or(100).clamp(1, limit_cap);
     let path = state.audit_log_path.read().clone();
     let Some(path) = path else {
         return Ok(Json(AuditTailResponse {
