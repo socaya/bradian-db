@@ -19,6 +19,42 @@ use serde_json::json;
 use crate::error::ApiErrorResponse;
 use crate::state::{QueryHistoryEntry, SharedState};
 
+/// ADR 0473 — typed JSON 400 body on query-
+/// string deserialize failure. axum's built-in
+/// `Query` extractor returns plain text on
+/// rejection; `TypedQuery` wraps the same
+/// `serde_urlencoded` parse but maps errors
+/// into our typed `ApiErrorResponse` envelope
+/// so callers see a `{code, message}` body
+/// matching every other 4xx path.
+pub struct TypedQuery<T>(pub T);
+
+#[axum::async_trait]
+impl<T, S> axum::extract::FromRequestParts<S> for TypedQuery<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiErrorResponse;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let query = parts.uri.query().unwrap_or("");
+        match serde_urlencoded::from_str::<T>(query) {
+            Ok(value) => Ok(Self(value)),
+            Err(err) => Err(ApiErrorResponse {
+                status: StatusCode::BAD_REQUEST,
+                body: crate::error::ApiError::new(
+                    "bad_request",
+                    format!("invalid query string: {err}"),
+                ),
+            }),
+        }
+    }
+}
+
 static QUERY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical API router. Mounts the DAP analytical endpoints plus the DHIS2
@@ -536,7 +572,7 @@ pub struct AuditTailResponse {
 
 async fn audit_tail(
     State(state): State<SharedState>,
-    axum::extract::Query(params): axum::extract::Query<AuditTailParams>,
+    TypedQuery(params): TypedQuery<AuditTailParams>,
 ) -> Result<Json<AuditTailResponse>, ApiErrorResponse> {
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let path = state.audit_log_path.read().clone();

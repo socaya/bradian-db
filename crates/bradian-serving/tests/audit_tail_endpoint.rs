@@ -3177,3 +3177,50 @@ async fn audit_tail_empty_query_still_works_under_strict_mode() {
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+// ---------- ADR 0473: typed JSON 400 body for query-parse failure ----------
+
+#[tokio::test]
+async fn audit_tail_unknown_param_400_body_is_typed_json() {
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&princpal=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("ADR 0473: 400 body is JSON, not plain text");
+    assert_eq!(v["code"], "bad_request");
+    assert!(v["message"].as_str().unwrap().contains("princpal"),
+        "message names the offending field; got {v:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_malformed_query_400_body_is_typed_json() {
+    // Not an unknown-field case; limit=notanumber
+    // is a deserialization failure for usize. The
+    // typed body still fires.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=notanumber")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .expect("ADR 0473: every query-parse 400 is JSON");
+    assert_eq!(v["code"], "bad_request");
+}

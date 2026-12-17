@@ -21,6 +21,12 @@ bradian-security = { workspace = true }
 bradian-relational = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
+# ADR 0473 — typed 400 body on /audit/tail
+# query-string parse failure. serde_urlencoded
+# is already a transitive dep via axum; declare
+# directly so the custom extractor can own the
+# deserialize + error mapping.
+serde_urlencoded = "0.7"
 thiserror    = { workspace = true }
 anyhow       = { workspace = true }
 tokio        = { workspace = true }
