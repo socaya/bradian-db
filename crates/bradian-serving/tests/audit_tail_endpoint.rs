@@ -3109,3 +3109,71 @@ async fn audit_tail_principal_not_in_single_value_works() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, vec![2]);
 }
+
+// ---------- ADR 0472: reject unknown query params with 400 ----------
+
+#[tokio::test]
+async fn audit_tail_unknown_param_rejected_with_400() {
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    // "princpal" is a typo for "principal" — the
+    // old silently-ignored path would have returned
+    // the full audit log, hiding the mistake.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&princpal=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST,
+        "typo'd param triggers 400 instead of silently matching all rows");
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("princpal") || body.contains("unknown"),
+        "400 body names the offending field; body={body}");
+}
+
+#[tokio::test]
+async fn audit_tail_valid_params_still_work_under_strict_mode() {
+    // Backward-compat witness: every existing
+    // filter name still deserializes.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=alice&action_in=execute_rows")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1]);
+}
+
+#[tokio::test]
+async fn audit_tail_empty_query_still_works_under_strict_mode() {
+    // Default state (no filters) must still pass
+    // the deny_unknown_fields check.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

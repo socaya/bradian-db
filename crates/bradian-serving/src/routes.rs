@@ -191,6 +191,7 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
 /// matching rows (not `limit` raw lines of which
 /// most get discarded).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditTailParams {
     pub limit: Option<usize>,
     /// ADR 0388 — exact-match principal filter.
