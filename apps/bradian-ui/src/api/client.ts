@@ -119,6 +119,10 @@ export const api = {
       /// union. Preserves single-value
       /// `principal` for one-shot queries.
       principal_in?: string;
+      /// ADR 0471 — symmetric negation.
+      /// Excludes entries whose principal_id
+      /// is in the listed set.
+      principal_not_in?: string;
       action?: string;
       /// ADR 0468 — comma-separated action
       /// union (e.g. "spiffe_rejected,
@@ -251,6 +255,7 @@ export const api = {
     params.set('limit', String(Math.max(1, Math.min(1000, limit))));
     if (filters.principal) params.set('principal', filters.principal);
     if (filters.principal_in) params.set('principal_in', filters.principal_in);
+    if (filters.principal_not_in) params.set('principal_not_in', filters.principal_not_in);
     if (filters.action) params.set('action', filters.action);
     if (filters.action_in) params.set('action_in', filters.action_in);
     if (filters.action_not_in) params.set('action_not_in', filters.action_not_in);

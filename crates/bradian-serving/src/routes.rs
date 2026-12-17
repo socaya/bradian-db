@@ -203,6 +203,13 @@ pub struct AuditTailParams {
     /// Preserves single-value `principal`
     /// for one-shot queries.
     pub principal_in: Option<String>,
+    /// ADR 0471 — symmetric negation of
+    /// `principal_in`. EXCLUDES entries
+    /// whose `principal_id` is in the set.
+    /// Every audit entry has a
+    /// principal_id, so no absence-is-pass
+    /// case.
+    pub principal_not_in: Option<String>,
     /// ADR 0388 — exact-match action filter
     /// (`execute_rows`, `session_cancel`, etc.).
     pub action: Option<String>,
@@ -572,6 +579,11 @@ async fn audit_tail(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>())
             .filter(|v| !v.is_empty()),
+        principal_not_in: params.principal_not_in.map(|csv| csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>())
+            .filter(|v| !v.is_empty()),
         action:    params.action,
         action_in: params.action_in.map(|csv| csv.split(',')
             .map(|s| s.trim().to_string())
@@ -701,10 +713,12 @@ async fn audit_tail(
 /// identical to the ADR 0387 shape.
 #[derive(Debug, Default)]
 struct AuditTailFilters {
-    principal:    Option<String>,
+    principal:        Option<String>,
     /// ADR 0470 — pre-parsed principal union set.
-    principal_in: Option<Vec<String>>,
-    action:       Option<String>,
+    principal_in:     Option<Vec<String>>,
+    /// ADR 0471 — pre-parsed principal negation set.
+    principal_not_in: Option<Vec<String>>,
+    action:           Option<String>,
     /// ADR 0468 — pre-parsed action union set.
     action_in:     Option<Vec<String>>,
     /// ADR 0469 — pre-parsed action negation set.
@@ -807,6 +821,12 @@ impl AuditTailFilters {
             // principal_id is byte-exactly in
             // the configured set.
             if !set.iter().any(|v| v == &entry.principal_id) { return false; }
+        }
+        if let Some(set) = &self.principal_not_in {
+            // ADR 0471 — EXCLUDE if principal_id
+            // is byte-exactly in the configured
+            // set.
+            if set.iter().any(|v| v == &entry.principal_id) { return false; }
         }
         if let Some(a) = &self.action {
             if &entry.action != a { return false; }

@@ -3035,3 +3035,77 @@ async fn audit_tail_principal_in_composes_with_exact_principal() {
         .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
     assert_eq!(ts, Vec::<i64>::new());
 }
+
+// ---------- ADR 0471: principal_not_in CSV negation ----------
+
+#[tokio::test]
+async fn audit_tail_principal_not_in_excludes_listed_principals() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+        sample_entry_as(3, "execute_rows", "carol"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal_not_in=alice%2Cbob")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![3],
+        "alice + bob excluded; only carol remains; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_principal_in_and_not_in_compose_as_set_difference() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+        sample_entry_as(3, "execute_rows", "carol"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    // in={alice,bob,carol} AND not_in={bob} → alice + carol.
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal_in=alice%2Cbob%2Ccarol&principal_not_in=bob")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![1, 3],
+        "set difference: all-minus-bob; got {ts:?}");
+}
+
+#[tokio::test]
+async fn audit_tail_principal_not_in_single_value_works() {
+    let state = make_state();
+    let path = seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+        sample_entry_as(2, "execute_rows", "bob"),
+    ]);
+    state.attach_audit_log_path(path);
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal_not_in=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ts: Vec<i64> = v["entries"].as_array().unwrap().iter()
+        .map(|e| e["timestamp_ms"].as_i64().unwrap()).collect();
+    assert_eq!(ts, vec![2]);
+}
