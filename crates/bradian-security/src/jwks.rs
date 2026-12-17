@@ -565,20 +565,48 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_rotation_survives_fetch_errors_and_keeps_ticking() {
+        // ADR 0474 — poll for progress with a
+        // generous deadline instead of
+        // sleep-then-check. The previous
+        // sleep-200ms-expect-2-attempts variant
+        // flaked on busy CI: with
+        // MissedTickBehavior::Delay plus a slow
+        // first fetch, tick 2 didn't complete
+        // inside the window.
         let cache = JwksCache::new(Duration::from_secs(60));
         let client = reqwest::Client::builder().build().unwrap();
         let handle = cache.spawn_rotation(
             client, "http://127.0.0.1:1/jwks.json",
             Duration::from_millis(40),
         );
-        // Wait for several ticks to land.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait up to 5 s for at least 2 ERRORS
+        // to have been recorded. Polling
+        // `fetch_errors` instead of
+        // `fetch_attempts` closes a race where
+        // `fetch_attempts` is bumped BEFORE the
+        // connect awaits and `fetch_errors`
+        // AFTER — the previous attempts-only
+        // poll could see attempts=2 while the
+        // second connect was still in-flight,
+        // then fail the attempts==errors
+        // invariant.
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(5);
+        while cache.fetch_errors() < 2
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let attempts = cache.fetch_attempts();
         let errors   = cache.fetch_errors();
-        assert!(attempts >= 2,
-            "rotation should have fired ≥ 2 times in 200 ms: attempts={attempts}");
-        assert_eq!(attempts, errors,
-            "every attempt should have failed against the dead URL");
+        assert!(errors >= 2,
+            "rotation should have recorded ≥ 2 errors in 5 s: errors={errors}");
+        // attempts can be errors+1 if a third
+        // connect is in-flight; allow that gap
+        // and only require they didn't diverge
+        // further.
+        assert!(attempts <= errors + 1,
+            "attempts ({attempts}) should trail errors ({errors}) by at most 1");
         // The task is still alive; aborting cleans up.
         assert!(!handle.is_finished(),
             "rotation task must NOT exit on a transient fetch error");
@@ -587,13 +615,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_rotation_cache_stays_stale_until_fetch_succeeds() {
+        // ADR 0474 — poll for ≥1 failed attempt
+        // instead of sleep-then-check; same
+        // rationale as the sibling test.
         let cache = JwksCache::new(Duration::from_millis(100));
         let client = reqwest::Client::builder().build().unwrap();
         let handle = cache.spawn_rotation(
             client, "http://127.0.0.1:1/jwks.json",
             Duration::from_millis(30),
         );
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(5);
+        while cache.fetch_attempts() < 1
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cache.fetch_attempts() >= 1,
+            "at least one fetch attempt should have fired");
         assert!(!cache.is_fresh(),
             "no successful fetch → cache should remain stale");
         assert!(cache.is_empty());
