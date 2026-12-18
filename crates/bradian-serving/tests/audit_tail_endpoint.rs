@@ -3381,3 +3381,82 @@ async fn audit_tail_unknown_param_no_hint_when_nothing_close() {
     assert!(!msg.contains("did you mean"),
         "no hint for unrecognisable field; got {msg}");
 }
+
+// ---------- ADR 0477: audit_tail_requests_total counter ----------
+
+#[tokio::test]
+async fn audit_tail_requests_counter_bumps_on_every_call() {
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    // Fire 3 tail calls.
+    for _ in 0..3 {
+        let _ = app.clone().oneshot(
+            Request::builder()
+                .uri("/api/analytics/v1/audit/tail?limit=10")
+                .header("authorization", format!("Bearer {}", admin_token()))
+                .body(axum::body::Body::empty()).unwrap()
+        ).await.unwrap();
+    }
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_audit_tail_requests_total 3"),
+        "counter at 3 after three calls; body=\n{body}");
+}
+
+#[tokio::test]
+async fn audit_tail_requests_counter_bumps_on_zero_entry_returns() {
+    // Pre-filter counter: even a tail call that
+    // matches zero entries still bumps.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry_as(1, "execute_rows", "alice"),
+    ]));
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&principal=nobody")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_audit_tail_requests_total 1"),
+        "zero-match tail still counts; body=\n{body}");
+}
+
+#[tokio::test]
+async fn audit_tail_requests_counter_does_not_bump_on_400() {
+    // Unknown-field 400 (ADR 0472) rejects at
+    // the extractor before the handler body
+    // runs — counter stays at 0.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let _ = app.clone().oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?princpal=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let response = app.oneshot(
+        Request::builder().uri("/metrics")
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("bradian_audit_tail_requests_total 0"),
+        "400-rejected tail doesn't reach the handler; body=\n{body}");
+}

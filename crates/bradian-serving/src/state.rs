@@ -250,6 +250,14 @@ pub struct ServerState {
     /// ADR 0464:
     /// strict + empty = aggregate.
     pub spiffe_rejected_strict_total: std::sync::atomic::AtomicU64,
+    /// ADR 0477 — bump on every call to
+    /// `/api/analytics/v1/audit/tail`.
+    /// Dashboards polling the endpoint for
+    /// SIEM / alerting can show up as a
+    /// spike here; the counter is pre-filter
+    /// (every call is counted, even if it
+    /// returns 0 entries after matching).
+    pub audit_tail_requests_total: std::sync::atomic::AtomicU64,
     /// ADR 0441 — bump whenever the bearer
     /// middleware returns an ADR 0440 403 for
     /// a non-admin principal. Surfaces as
@@ -377,6 +385,7 @@ impl ServerState {
             require_spiffe_allow_list: RwLock::new(false),
             spiffe_allow_list_empty_total: std::sync::atomic::AtomicU64::new(0),
             spiffe_rejected_strict_total: std::sync::atomic::AtomicU64::new(0),
+            audit_tail_requests_total: std::sync::atomic::AtomicU64::new(0),
             forbidden_non_admin_total: std::sync::atomic::AtomicU64::new(0),
         })
     }

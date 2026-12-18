@@ -301,6 +301,17 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> impl IntoResponse
         "# HELP bradian_spiffe_rejected_strict_total ADR 0422 strict-mode rejections (URI didn't match configured allow-list); slice of _rejected_total\n\
          # TYPE bradian_spiffe_rejected_strict_total counter\n\
          bradian_spiffe_rejected_strict_total {spiffe_strict}\n"));
+    // ADR 0477 — observability for the
+    // /audit/tail endpoint itself. Lets
+    // operators detect dashboard hot-looping
+    // or SIEM over-pull before the audit log
+    // becomes the hot spot.
+    let audit_tail_requests = state.audit_tail_requests_total
+        .load(std::sync::atomic::Ordering::SeqCst);
+    body.push_str(&format!(
+        "# HELP bradian_audit_tail_requests_total ADR 0477 count of /audit/tail GETs (every call, including 0-entry returns)\n\
+         # TYPE bradian_audit_tail_requests_total counter\n\
+         bradian_audit_tail_requests_total {audit_tail_requests}\n"));
     (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, crate::wire::PROMETHEUS_CONTENT_TYPE)],
@@ -662,6 +673,12 @@ async fn audit_tail(
     State(state): State<SharedState>,
     TypedQuery(params): TypedQuery<AuditTailParams>,
 ) -> Result<Json<AuditTailResponse>, ApiErrorResponse> {
+    // ADR 0477 — bump before touching any
+    // filter state so dashboards see every
+    // call, including the ones that go on to
+    // return 0 entries.
+    state.audit_tail_requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // ADR 0475 — the cap used to be hardcoded
     // to 1000; now it's a runtime-tunable
     // setting on ServerState (default 1000 for
