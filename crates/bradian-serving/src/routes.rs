@@ -44,15 +44,103 @@ where
         let query = parts.uri.query().unwrap_or("");
         match serde_urlencoded::from_str::<T>(query) {
             Ok(value) => Ok(Self(value)),
-            Err(err) => Err(ApiErrorResponse {
-                status: StatusCode::BAD_REQUEST,
-                body: crate::error::ApiError::new(
-                    "bad_request",
-                    format!("invalid query string: {err}"),
-                ),
-            }),
+            Err(err) => {
+                // ADR 0476 — did-you-mean on
+                // unknown-field 400s. Parse the
+                // serde error to extract the
+                // unknown field + its "expected
+                // one of" list, compute the
+                // nearest edit-distance match
+                // and append a hint.
+                let raw = err.to_string();
+                let message = match suggest_field_hint(&raw) {
+                    Some(hint) => format!("invalid query string: {raw} (did you mean `{hint}`?)"),
+                    None => format!("invalid query string: {raw}"),
+                };
+                Err(ApiErrorResponse {
+                    status: StatusCode::BAD_REQUEST,
+                    body: crate::error::ApiError::new("bad_request", message),
+                })
+            }
         }
     }
+}
+
+/// ADR 0476 — parse a serde-deny-unknown
+/// error message and compute a did-you-mean
+/// suggestion.
+///
+/// Expected shape:
+/// ```text
+/// unknown field `princpal`, expected one of
+///   `limit`, `principal`, `action`, ...
+/// ```
+///
+/// Returns the closest expected field to
+/// the unknown, by case-insensitive
+/// Levenshtein distance ≤ 2. Returns `None`
+/// when the message isn't the deny-unknown
+/// shape or no field is close enough.
+fn suggest_field_hint(err: &str) -> Option<String> {
+    let unknown = backtick_after(err, "unknown field")?;
+    let expected_raw = after(err, "expected one of")?;
+    let expected: Vec<String> = expected_raw.split(',')
+        .filter_map(|chunk| {
+            let s = chunk.trim();
+            let s = s.strip_prefix('`').unwrap_or(s);
+            let s = s.strip_suffix('`').unwrap_or(s);
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        })
+        .collect();
+    let unknown_lc = unknown.to_lowercase();
+    expected.iter()
+        .filter_map(|cand| {
+            let d = levenshtein(&unknown_lc, &cand.to_lowercase());
+            if d <= 2 { Some((d, cand.clone())) } else { None }
+        })
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+/// Return the backticked token right after
+/// `needle` in `haystack`. `None` if the
+/// needle isn't present or no backtick pair
+/// follows.
+fn backtick_after(haystack: &str, needle: &str) -> Option<String> {
+    let rest = haystack.split_once(needle)?.1;
+    let after_tick = rest.split_once('`')?.1;
+    let (field, _) = after_tick.split_once('`')?;
+    Some(field.to_string())
+}
+
+/// Return everything in `haystack` after
+/// `needle`. `None` if the needle isn't
+/// present.
+fn after<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    haystack.split_once(needle).map(|(_, rest)| rest)
+}
+
+/// Classic Levenshtein edit distance.
+/// Short strings (≤ 32 chars each);
+/// the allocation is bounded.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() { return b.len(); }
+    if b.is_empty() { return a.len(); }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, bc) in b.iter().enumerate() {
+            let cost = if ac == bc { 0 } else { 1 };
+            curr[j + 1] = (curr[j] + 1)              // insert
+                .min(prev[j + 1] + 1)                // delete
+                .min(prev[j] + cost);                // sub
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 static QUERY_SEQ: AtomicU64 = AtomicU64::new(1);

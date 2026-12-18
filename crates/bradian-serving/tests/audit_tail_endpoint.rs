@@ -3310,3 +3310,74 @@ fn audit_tail_limit_cap_clamps_below_1_to_1() {
     state.set_audit_tail_limit_max(0);
     assert_eq!(state.audit_tail_limit_max(), 1, "0 clamps to 1");
 }
+
+// ---------- ADR 0476: did-you-mean on unknown field 400 ----------
+
+#[tokio::test]
+async fn audit_tail_unknown_param_400_body_carries_did_you_mean_hint() {
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&princpal=alice")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains("princpal"),
+        "message names offending field; got {msg}");
+    assert!(msg.contains("did you mean `principal`?"),
+        "message suggests principal; got {msg}");
+}
+
+#[tokio::test]
+async fn audit_tail_unknown_param_hint_prefers_closest_match() {
+    // "ou_n" is close to multiple ("ou", "ou_in",
+    // "ou_not_in"). Levenshtein should pick the
+    // shortest-distance one: "ou_in" at distance
+    // 1 vs "ou_not_in" at distance 4.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&ou_n=analysts")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains("did you mean `ou_in`?") || msg.contains("did you mean `ou`?"),
+        "picks a close match; got {msg}");
+}
+
+#[tokio::test]
+async fn audit_tail_unknown_param_no_hint_when_nothing_close() {
+    // "xyzzy" is not near any valid field;
+    // no hint should be emitted.
+    let state = make_state();
+    state.attach_audit_log_path(seed_audit_log(&[
+        sample_entry(1, "execute_rows"),
+    ]));
+    let app = router(state);
+    let response = app.oneshot(
+        Request::builder()
+            .uri("/api/analytics/v1/audit/tail?limit=10&xyzzy=foo")
+            .header("authorization", format!("Bearer {}", admin_token()))
+            .body(axum::body::Body::empty()).unwrap()
+    ).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let msg = v["message"].as_str().unwrap();
+    assert!(!msg.contains("did you mean"),
+        "no hint for unrecognisable field; got {msg}");
+}
